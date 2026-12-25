@@ -26,12 +26,14 @@
   }
 
   // ---------- Збереження ----------
-  let oldRoom = false;
+  let oldRoom = false, oldMoney = false;
   function load() {
     try {
       const s = JSON.parse(localStorage.getItem(KEY));
       if (s && s.v === 1 && s.shares && Array.isArray(s.log) && PIECES[s.color]) {
         if (s.net && !CODE.test(s.net.room)) { delete s.net; oldRoom = true; }
+        // Картка з часів паперових грошей: рахунка в ній ще не було.
+        if (typeof s.cash !== 'number') { s.cash = R.START_CASH; s.log.forEach((e) => { e.lock = true; }); oldMoney = true; }
         return s;
       }
     } catch (e) { /* пошкоджений запис: починаємо нову гру */ }
@@ -74,7 +76,7 @@
     return {
       num, id: String(raw.id || ''), name: String(raw.name || 'Гравець ' + num).slice(0, 30),
       color: has(PIECES, raw.color) ? raw.color : 'white', ring: raw.ring === 'outer' ? 'outer' : 'inner',
-      image: int(raw.image), product: Math.max(0, int(raw.product)), debt: Math.max(0, int(raw.debt)), shares,
+      cash: int(raw.cash), edits: int(raw.edits), image: int(raw.image), product: Math.max(0, int(raw.product)), debt: Math.max(0, int(raw.debt)), shares,
       tenders: known(raw.tenders, T), directors: known(raw.directors, E), won: raw.won === true,
       done: Object.values(raw.done || {}).map(String)
     };
@@ -94,12 +96,53 @@
     }).filter((o) => (o.from === S.num) !== (o.to === S.num) && (o.kind === 'pay' ? o.sum > 0
       : ['sell', 'buy'].includes(o.side) && (o.kind === 'shares' ? has(E, o.item) && o.n > 0 && o.n <= 100 : o.kind === 'tender' && has(T, o.item))));
   }
-  const openOffers = () => (inRoom() ? offers().filter((o) => !o.status && !S.net.done.includes(o.id)) : []);
+  const openOffers = () => (inRoom() ? offers().filter((o) => !o.status && !S.net.done.includes(o.id) && o.kind !== 'pay') : []);
 
   const publicCard = (s) => ({
-    id: s.net.id, name: s.name, num: s.num, color: s.color, ring: s.ring, image: s.image, product: s.product, debt: s.debt,
-    shares: s.shares, tenders: s.tenders, directors: s.directors, won: s.won, done: s.net.done
+    id: s.net.id, name: s.name, num: s.num, color: s.color, ring: s.ring, cash: s.cash, image: s.image, product: s.product, debt: s.debt,
+    edits: s.net.edits || 0, shares: s.shares, tenders: s.tenders, directors: s.directors, won: s.won, done: s.net.done
   });
+
+  // ---------- Черга ходів ----------
+  // turn = { n: номер ходу, p: номер гравця }. База приймає лише наступний n, тож хід не передасться двічі.
+  let busy = false, notice = null;
+  function turn() {
+    const t = inRoom() && ROOM && ROOM.turn, n = t ? int(t.n) : 0, p = t ? int(t.p) : 0;
+    return n > 0 && p >= 1 && p <= 6 ? { n, p } : null;
+  }
+  const turnN = () => { const t = turn(); return t ? t.n : 0; };
+  const myTurn = () => { const t = turn(); return !!(t && t.p === S.num); };
+  const acted = () => (inRoom() && S.act && S.act.n === turnN() ? S.act.k : '');
+  const gotIncome = (id) => !!(inRoom() && S.got && S.got.n === turnN() && S.got.ids.includes(id));
+  const withIncome = (s, id) => { s.got = { n: turnN(), ids: (S.got && S.got.n === turnN() ? S.got.ids : []).concat(id) }; return s; };
+
+  // Чому зараз не можна діяти у свій хід. Порожній рядок означає, що можна. Без кімнати обмежень немає.
+  function turnLock() {
+    if (!inRoom()) return '';
+    if (S.won || others().some((p) => p.won)) return 'Гру закінчено.';
+    if (!turn()) return 'Гру ще не почато.';
+    return myTurn() ? '' : `Зараз ходить ${playerName(turn().p)}.`;
+  }
+  // За один хід грають одну клітинку. Виняток із правил: після залучення директора можна провести вибори.
+  function cellLock(kind) {
+    if (!inRoom()) return '';
+    const why = turnLock(), was = acted();
+    if (why) return why;
+    if (S.cash < 0) return 'Спершу покрий нестачу грошей.';
+    return was && !(kind === 'election' && was === 'attract') ? 'Цього ходу клітинку вже зіграно.' : '';
+  }
+  // Країни є лише на зовнішньому колі.
+  const incomeLock = () => turnLock() || (S.ring === 'inner' ? 'Ти на внутрішньому колі, країн тут немає.' : '');
+  const editLock = () => (inRoom() && turn() && !myTurn() ? 'Виправляти картку можна лише у свій хід.' : '');
+  const canUndo = () => S.log.length > 0 && !S.log[0].lock && (!inRoom() || (S.log[0].turn || 0) === turnN());
+
+  function passTurn(t) {
+    const nums = readPlayers(ROOM).map((p) => p.num), next = { n: t.n + 1, p: nums.find((n) => n > t.p) || nums[0] };
+    return Sync.put(S.net.room, 'turn', next).then((ok) => {
+      if (ok && turnN() < next.n) ROOM = Object.assign({}, ROOM, { turn: next });
+      return ok;
+    });
+  }
 
   function push() {
     clearTimeout(pushTimer);
@@ -120,6 +163,7 @@
 
   function onRoom(room) {
     if (!inRoom()) return;
+    const before = turn(), known = ROOM ? others() : [];
     ROOM = room;
     const mine = room && room.players && room.players['p' + S.num];
     if (mine && mine.id !== S.net.id) {
@@ -130,6 +174,10 @@
     }
     if (!mine) { lastPush = ''; push(); }
     settle();
+    const now = turn();
+    if (now && mine && !room.players['p' + now.p]) passTurn(now).catch(() => {});
+    if (now && now.p === S.num && before && before.n !== now.n) { toast('Твій хід!'); if (navigator.vibrate) navigator.vibrate(200); }
+    others().forEach((p) => { const old = known.find((x) => x.num === p.num); if (old && p.edits > old.edits) toast(p.name + ' виправляє свою картку вручну'); });
     soft();
   }
 
@@ -137,10 +185,13 @@
   function settle() {
     let note = '', traded = false;
     offers().forEach((o) => {
-      if (!o.status || S.net.done.includes(o.id)) return;
+      if ((!o.status && o.kind !== 'pay') || S.net.done.includes(o.id)) return;
       const mine = o.from === S.num, who = playerName(mine ? o.to : o.from);
-      if (o.kind === 'pay') { if (mine) note = who + ': оплату підтверджено'; }
-      else if (o.status === 'yes') { S = R.applyOffer(S, o, who); note = 'Записано: ' + S.log[0].lines[0]; traded = true; }
+      if (o.kind === 'pay') {
+        S = R.applyPay(S, o, who);
+        if (mine) { S.act = { n: turnN(), k: 'client' }; note = 'Записано: ' + S.log[0].lines[0]; }
+        else notice = { who, sum: o.sum };
+      } else if (o.status === 'yes') { S = R.applyOffer(S, o, who); note = 'Записано: ' + S.log[0].lines[0]; traded = true; }
       else if (mine && o.status === 'no') note = who + ': пропозицію відхилено';
       S = Object.assign({}, S, { net: Object.assign({}, S.net, { done: S.net.done.concat(o.id) }) });
       note = note || ' ';
@@ -157,8 +208,8 @@
     if (f && f.tagName === 'INPUT') renderModal(); else render();
   }
 
-  function sendOffer(o) {
-    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 5), code = S.net.room;
+  function sendOffer(o, fixedId) {
+    const id = fixedId || Date.now().toString(36) + Math.random().toString(36).slice(2, 5), code = S.net.room;
     return Sync.put(code, 'offers/' + id, o).then((ok) => {
       if (!ok) throw new Error('denied');
       ROOM = Object.assign({}, ROOM, { offers: Object.assign({}, ROOM && ROOM.offers, { [id]: Object.assign({}, o, ROOM && ROOM.offers && ROOM.offers[id]) }) });
@@ -190,8 +241,8 @@
     const room = await Sync.get(code), raw = room && room.players && room.players['p' + num];
     if (!raw) return null;
     const p = readPlayer(raw, num), s = R.newGame(p);
-    ['ring', 'image', 'product', 'debt', 'shares', 'tenders', 'directors', 'won'].forEach((k) => { s[k] = p[k]; });
-    s.net = { room: code, id: deviceId(), done: p.done };
+    ['ring', 'cash', 'image', 'product', 'debt', 'shares', 'tenders', 'directors', 'won'].forEach((k) => { s[k] = p[k]; });
+    s.net = { room: code, id: deviceId(), done: p.done, edits: p.edits };
     // prev доводить базі, що ми знаємо попередній запис, тож номер можна забрати одним кроком.
     if (!(await Sync.put(code, 'players/p' + num, Object.assign(publicCard(s), { prev: p.id })))) throw new Error('denied');
     return s;
@@ -239,6 +290,31 @@
   };
   const readSum = (v) => { const t = String(v === undefined ? '' : v).replace(/\s/g, ''); return /^\d{1,7}$/.test(t) ? Number(t) : NaN; };
   const err = () => (ui.err ? `<p class="err" role="alert">${ui.err}</p>` : '');
+  // Частки гравців: спершу своя, далі інші, решта вільна в банку.
+  const holders = (id) => [{ name: 'Ти', color: S.color, n: S.shares[id] }].concat(others().map((p) => ({ name: p.name, color: p.color, n: p.shares[id] }))).filter((h) => h.n > 0);
+  const free = (id) => R.maxBuy(S, id, taken(id));
+  const shareBar = (id) => `<span class="bar" aria-hidden="true">${holders(id).map((h) => `<i style="width:${h.n}%;background:${PIECES[h.color].bg}"></i>`).join('')}</span>`;
+  const shareText = (id) => holders(id).map((h) => h.name + ' ' + h.n).concat('у банку ' + free(id)).join(', ');
+  const dot = (color) => `<i class="dot" style="background:${color}"></i>`;
+  const shareRow = (id, a, v) => `<button class="row share" ${act(a, v)} aria-label="${E[id].name}: ${esc(shareText(id))}"><span class="line"><span class="n">${E[id].name}</span><span class="c">${S.shares[id]}</span></span>${shareBar(id)}</button>`;
+  const legend = () => (others().length ? `<div class="legend">${[{ name: 'Ти', color: S.color }].concat(others()).map((p) => `<span>${dot(PIECES[p.color].bg)}${esc(p.name)}</span>`).join('')}<span>${dot('#C9D0D8')}банк</span></div>` : '');
+
+  // Смуга зверху: чий хід і що можна зробити просто зараз.
+  function turnBar(onMove) {
+    if (!inRoom() || S.won || others().some((p) => p.won)) return '';
+    const bar = (title, text, btn, p) => `<div class="cell turn" ${p ? `style="background:${PIECES[p.color].bg};color:${PIECES[p.color].fg}"` : ''}><div><b>${title}</b><span>${text}</span></div>${btn || ''}</div>`;
+    const t = turn();
+    if (!linked) return bar(ROOM ? 'Немає зв’язку' : 'З’єднуюся з грою…', 'Ходити можна, щойно він з’явиться.');
+    if (!t) return bar('Гру ще не почато', 'Зберіть усіх гравців і оберіть, хто ходить перший.', main('До гравців', 'swap', 'players'));
+    if (t.p !== S.num) {
+      const p = others().find((x) => x.num === t.p);
+      return bar(`Ходить ${esc(playerName(t.p))}`, `Поки що можна торгувати${S.debt ? ' або погасити борг' : ''}.`, '', p);
+    }
+    return acted() ? bar('Клітинку зіграно', 'Якщо все зроблено, передай хід далі.', main('Завершити хід', 'endTurn'))
+      : bar('Твій хід', 'Кинь кубик, постав фішку й обери клітинку.', onMove ? '' : main('Обрати клітинку', 'swap', 'move'));
+  }
+  const shortage = () => (S.cash < 0 ? `<div class="cell result bad"><strong>Не вистачає ${M(-S.cash)}</strong><div>Продай щось гравцям або візьми борг.</div>${main('Покрити нестачу', 'go', 'debt')}</div>` : '');
+  const why = (text) => `<p class="muted">${esc(text)}</p>`;
   const pieceSvg = (c) => `<svg aria-hidden="true" viewBox="0 0 40 72"><path d="M20 2c5 0 8 4 8 9 0 13 5 33 10 53 0 7-36 7-36 0C7 44 12 24 12 11c0-5 3-9 8-9z" fill="${PIECES[c].bg}" stroke="#14161A" stroke-width="2.5"/></svg>`;
 
   // ---------- Екрани ----------
@@ -259,7 +335,7 @@
         <div class="pieces">${Object.keys(PIECES).map((c) => `<button class="piece" ${act('color', c)} aria-label="${PIECES[c].name} фішка" aria-pressed="${ui.color === c}">${pieceSvg(c)}</button>`).join('')}</div></div>
       <div class="stack"><label for="name">Твоє ім’я</label><input id="name" data-f="name" maxlength="30" autocomplete="off" value="${esc(ui.name)}"></div>
       <div class="stack"><h2>Номер із картки «Клієнт»</h2>${dice('num', 'Номер', 'round')}</div>
-      <p style="border-top:2px solid var(--ink);padding-top:14px;font-size:17px;line-height:25px">Візьми з банку ${M(10000)} купюрами. Імідж, акції, продукт і борг починаються з нуля.</p>
+      <p style="border-top:2px solid var(--ink);padding-top:14px;font-size:17px;line-height:25px">На рахунку буде ${M(R.START_CASH)}, паперові гроші не потрібні. Імідж, акції, продукт і борг починаються з нуля.</p>
       ${S && !S.won ? '<p class="err">Поточну гру буде стерто.</p>' : ''}
       ${err()}${ui.resume ? plain('Це я, повернутися в гру', 'resume') : ''}
       <div class="push"><button class="btn main" ${act('start')} ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'З’єднуюся…' : { create: 'Створити гру', join: 'Приєднатися', solo: 'Почати гру' }[ui.how]}</button></div></main>`;
@@ -271,21 +347,22 @@
     return `<div class="who top" style="--piece:${p.bg};--on-piece:${p.fg}">
         <div class="badge" role="img" aria-label="Номер клієнта ${S.num}">${S.num}</div>
         <div class="txt"><h1>${esc(S.name)}</h1><div>${S.ring === 'outer' ? 'Зовнішнє коло' : 'Внутрішнє коло'}</div></div>
-        <button class="sq" ${act('undo')} aria-label="Скасувати останню дію" ${S.log.length ? '' : 'disabled'}>${I_UNDO}</button>
+        <button class="sq" ${act('undo')} aria-label="Скасувати останню дію" ${canUndo() ? '' : 'disabled'}>${I_UNDO}</button>
       </div><main>
       ${S.won ? '<div class="cell result good"><strong>Ти генеральний директор!</strong><div>Гру закінчено, перемога твоя.</div></div>' : ''}
       ${others().filter((x) => x.won).map((x) => `<div class="cell result bad"><strong>Гру закінчено</strong><div>Генеральним директором стає ${esc(x.name)}.</div></div>`).join('')}
+      ${turnBar()}${shortage()}
+      <button class="cell money" ${act('go', 'debt')}>${band('Гроші', C.cash, S.debt ? 'борг ' + M(S.debt) : 'боргу немає')}<b>${M(S.cash)}</b></button>
       <div class="two">
-        <div class="cell">${band('Імідж', C.image)}<div class="imgbox"><button class="step" ${act('img', -1)} aria-label="Зменшити імідж">−</button><output>${R.signed(S.image)}</output><button class="step" ${act('img', 1)} aria-label="Збільшити імідж">+</button></div></div>
+        <div class="cell">${band('Імідж', C.image)}<div class="imgbox">${inRoom() ? `<output>${R.signed(S.image)}</output>` : `<button class="step" ${act('img', -1)} aria-label="Зменшити імідж">−</button><output>${R.signed(S.image)}</output><button class="step" ${act('img', 1)} aria-label="Збільшити імідж">+</button>`}</div></div>
         <button class="cell" ${act('go', 'client')}>${band('Продукт', C.client)}<span class="prod"><b>${M(S.product)}</b><span>${S.product ? 'Чекає на клітинку «Клієнт»' : 'Поки нічого продавати'}</span></span></button>
       </div>
       <div class="cell">${band('Акції', C.ent, 'риска = 51 акція')}
-        ${Object.keys(E).map((id) => `<button class="row" ${act('go', 'ent/' + id)}><span class="n">${E[id].name}</span><span class="bar" aria-hidden="true"><i style="width:${S.shares[id]}%"></i></span><span class="c">${S.shares[id]}</span></button>`).join('')}</div>
+        ${legend()}${Object.keys(E).map((id) => shareRow(id, 'go', 'ent/' + id)).join('')}</div>
       <div class="two">
         <button class="cell" ${act('go', 'income')}>${band('Тендери', C.tender)}<span class="mini">${list(S.tenders, (id) => `<div><span>${T[id].name}</span><b>${M(T[id].income)}</b></div>`)}</span></button>
         <button class="cell" ${act('go', 'council')}>${band('Директори', C.council)}<span class="mini">${list(S.directors, (id) => `<div><span>${E[id].name}</span><b>× ${E[id].power}</b></div>`)}</span></button>
       </div>
-      <button class="cell row" style="border:2px solid var(--ink);background:${S.debt ? 'var(--bad)' : '#fff'}" ${act('go', 'debt')}><span class="n">Борг</span><b style="font-size:20px">${M(S.debt)}</b></button>
       </main>`;
   };
 
@@ -306,28 +383,37 @@
       t('+1 Імідж', '+1 іміджу', C.image, 'plus'), bonus, chance, casino, t('Старт', '+1 іміджу', '#F07F4F', 'startcell')
     ];
     const line = (name, to) => `<button class="row" ${act('go', to)}><span class="n">${name}</span>${I_NEXT}</button>`;
+    const room = inRoom(), locked = room && (cellLock() || !linked), mine = !turnLock();
+    const lines = (S.tenders.length && !incomeLock() ? line('Отримати дохід із тендера', 'income') : '') + line('Торгувати з гравцем', 'trade')
+      + (S.debt ? line('Погасити борг', 'debt') : '') + (room ? '' : line('Отримати або заплатити гроші', 'cash'));
+    const list = `<div class="list"><h2 style="margin:4px 0 6px">${room && mine ? 'Ще можна' : 'У будь-який момент'}</h2>${lines}</div>`;
+    if (locked) {
+      const over = S.won || others().some((p) => p.won), elect = acted() === 'attract' && !cellLock('election') && R.maxVotes(S) >= R.VOTES;
+      return `<main><h1>${over ? 'Гру закінчено' : myTurn() ? 'Мій хід' : turn() ? 'Зараз не твій хід' : 'Дії'}</h1>${turnBar(true)}${shortage()}${elect ? plain('Провести вибори', 'go', 'election') : ''}${list}</main>`;
+    }
     return `<main><h1>На яку клітинку ти став?</h1>
-      <p class="muted">${S.ring === 'outer' ? 'Зовнішнє коло' : 'Внутрішнє коло'}</p>
-      <div class="tiles">${(S.ring === 'outer' ? outer : inner).join('')}</div>
-      <div class="list"><h2 style="margin:4px 0 6px">У будь-який момент</h2>
-        ${line('Отримати дохід із тендера', 'income')}${line('Торгувати з гравцем', 'trade')}${line('Узяти або погасити борг', 'debt')}</div></main>`;
+      <p class="muted">${S.ring === 'outer' ? 'Зовнішнє коло' : 'Внутрішнє коло'}. На рахунку ${M(S.cash)}.</p>${shortage()}
+      <div class="tiles">${(S.ring === 'outer' ? outer : inner).join('')}</div>${list}
+      ${room ? plain('Завершити хід без дії', 'endTurn') : ''}</main>`;
   };
 
   V.ent = (id) => {
-    if (!E[id]) {
-      return `<main>${top('Яке підприємство?')}<div class="cell">${Object.keys(E).map((k) => `<button class="row" style="min-height:60px" ${act('swap', 'ent/' + k)}><span class="n">${E[k].name}<br><span class="muted">акція ${M(E[k].share)}, продукт ${M(E[k].product)}</span></span><span class="c">${S.shares[k]}</span></button>`).join('')}</div></main>`;
-    }
-    const e = E[id], own = S.shares[id], gone = taken(id), max = R.maxBuy(S, id, gone);
+    if (!E[id]) return `<main>${top('Яке підприємство?')}<div class="cell">${legend()}${Object.keys(E).map((k) => shareRow(k, 'swap', 'ent/' + k)).join('')}</div></main>`;
+    const e = E[id], own = S.shares[id], left = free(id), can = R.affordable(S, id), max = Math.min(left, can), out = R.output(S, id), stop = cellLock();
     ui.n = Math.min(ui.n || 10, max);
-    const after = own + ui.n, left = R.CONTROL - after, out = R.output(S, id);
-    return `<main>${top(e.name)}
+    const after = own + ui.n, need = R.CONTROL - after;
+    const head = `${top(e.name)}
       <div class="cell facts" style="background:${C.ent}"><div><span>У тебе акцій</span><b>${own}</b></div><div><span>Ціна акції</span><b>${M(e.share)}</b></div><div><span>Ціна продукту</span><b>${M(e.product)}</b></div></div>
-      <p>За один хід можна зробити щось одне.</p>
+      <div class="cell pad" style="gap:8px">${shareBar(id)}<div class="legend" style="padding:0">${holders(id).map((h) => `<span>${dot(PIECES[h.color].bg)}${esc(h.name)} <b>${h.n}</b></span>`).join('')}<span>${dot('#C9D0D8')}банк <b>${left}</b></span></div></div>`;
+    if (stop) return `<main>${head}${why(stop + ' Купувати акції та виробляти продукт можна у свій хід, на цій клітинці.')}</main>`;
+    return `<main>${head}
+      <p>За один хід можна зробити щось одне. На рахунку ${M(S.cash)}.</p>
       <section class="cell pad"><h2>Купити акції</h2>${max ? `${stepper('n', ui.n, 1, max, [10, 1])}
-        <p>Стане ${after} ${shareWord(after)}. ${left > 0 ? `До директора бракує ще ${left}.` : 'Цього досить, щоб залучити директора.'} ${inRoom() ? `У банку лишилося ${max}.` : 'На всіх гравців їх лише 100.'}</p>
-        ${main(`Купити за ${M(ui.n * e.share)}`, 'buy', id)}` : '<p>У банку більше немає акцій цього підприємства.</p>'}</section>
+        <p>Стане ${after} ${shareWord(after)}. ${need > 0 ? `До директора бракує ще ${need}.` : 'Цього досить, щоб залучити директора.'}</p>
+        ${main(`Купити за ${M(ui.n * e.share)}`, 'buy', id)}` : `<p>${left ? 'На акцію не вистачає грошей.' : 'У банку більше немає акцій цього підприємства.'}</p>`}</section>
       <section class="cell pad"><h2>Виробити продукт</h2>${own ? `<div class="sum">${own} × ${R.num(e.product)} = ${M(out)}</div>
-        <p>Вартість продукту зросте з ${M(S.product)} до ${M(S.product + out)}.</p>${plain(`Виробити на ${M(out)}`, 'produce', id)}` : '<p>Спершу потрібно мати акції цього підприємства.</p>'}</section></main>`;
+        <p>Вартість продукту зросте з ${M(S.product)} до ${M(S.product + out)}.</p>${plain(`Виробити на ${M(out)}`, 'produce', id)}` : '<p>Спершу потрібно мати акції цього підприємства.</p>'}</section>
+      ${plain('Нічого не робити', 'pass', e.name)}</main>`;
   };
 
   const dealScreen = (decisive) => {
@@ -341,16 +427,17 @@
         lines = [`Імідж зменшиться на ${loss}: було ${R.signed(S.image)}, стане ${R.signed(S.image - loss)}.`];
         btn = main('Записати результат', decisive ? 'decisiveFail' : 'dealFail');
       } else if (!decisive) {
-        lines = [`Візьми з банку ${M(d.income)}.`, 'У картці нічого не змінюється.'];
-        btn = main('Готово', 'home');
+        lines = [`На рахунок прийде ${M(d.income)}.`];
+        btn = main(`Отримати ${M(d.income)}`, 'winDeal', ui.deal);
       } else {
-        const go = `Перейди на зовнішнє коло, на «Імідж» ${d.to}. Імідж обнулиться.`;
-        if (!S.debt) { lines = [`Візьми з банку ${M(d.income)}.`, go]; btn = main('Перейти на зовнішнє коло', 'outer'); }
-        else {
-          const rest = d.income - S.debt;
-          lines = [`Дохід ${M(d.income)}, а борг ${M(S.debt)}. Щоб вийти, борг треба погасити.`,
-            rest > 0 ? `Після цього візьми з банку решту: ${M(rest)}.` : rest < 0 ? `Доходу не вистачає, доплати банку ${M(-rest)}.` : 'Дохід якраз покриває борг.', go];
-          btn = main('Погасити борг і перейти', 'outer') + plain(`Лишитися і взяти ${M(d.income)}`, 'home');
+        const go = `Перейди на зовнішнє коло, на «Імідж» ${d.to}. Імідж обнулиться.`, stay = plain(`Лишитися і взяти ${M(d.income)}`, 'stay', ui.deal);
+        if (!S.debt) { lines = [`На рахунок прийде ${M(d.income)}.`, go]; btn = main('Перейти на зовнішнє коло', 'outer', ui.deal); }
+        else if (R.canGoOuter(S, d.income)) {
+          lines = [`Дохід ${M(d.income)}, борг ${M(S.debt)}. Щоб вийти, борг треба погасити. На рахунку лишиться ${M(S.cash + d.income - S.debt)}.`, go];
+          btn = main('Погасити борг і перейти', 'outer', ui.deal) + stay;
+        } else {
+          lines = [`Дохід ${M(d.income)}, але борг ${M(S.debt)} погасити ще нема чим. Доведеться лишитися на внутрішньому колі.`];
+          btn = main(`Отримати ${M(d.income)}`, 'stay', ui.deal);
         }
       }
       res = `<div class="cell facts"><div><span>Кубики</span><b>${sum}</b></div><div><span>Імідж</span><b>${R.signed(S.image)}</b></div><div><span>Разом</span><b>${R.signed(r.total)}</b></div><div><span>Потрібно</span><b>${d.need}</b></div></div>
@@ -367,60 +454,98 @@
     const id = ui.country, sum = rolled(), owner = id && tenderOwner(id);
     let body = '', btn = '';
     if (id && S.tenders.includes(id)) {
-      body = `<div class="cell result good"><strong>Це твоя фабрика</strong><div>Візьми з банку ${M(T[id].income)}.</div></div>`;
-      btn = main('Готово', 'home');
+      const got = gotIncome(id);
+      body = `<div class="cell result good"><strong>Це твоя фабрика</strong><div>${got ? 'Дохід за цей хід уже отримано.' : `На рахунок прийде ${M(T[id].income)}.`}</div></div>`;
+      btn = got ? main('Готово', 'pass', T[id].name) : main(`Отримати ${M(T[id].income)}`, 'landIncome', id);
     } else if (owner) {
-      body = `<div class="cell result bad"><strong>Тут уже є фабрика</strong><div>Її власник – ${esc(owner.name)}. Пропусти хід.</div></div>`;
-      btn = main('Готово', 'home');
+      body = `<div class="cell result bad"><strong>Тут уже є фабрика</strong><div>Її власник: ${esc(owner.name)}. Платити нічого не треба, але хід пропускаєш.</div></div>`;
+      btn = main('Пропустити хід', 'skipCell', T[id].name + ': чужа фабрика');
     } else if (id) {
       body = twoDice();
       if (sum) {
-        const win = R.tenderWin(id, sum), price = R.tenderPrice(id);
+        const win = R.tenderWin(id, sum), price = R.tenderPrice(id), can = S.cash >= price;
         body += win
-          ? `<div class="cell result good" aria-live="polite"><strong>Тендер виграно: ${sum} більше за ${T[id].tender}</strong><div>Можеш збудувати фабрику за ${M(price)}. Вона приноситиме ${M(T[id].income)} щокола, починаючи з наступного.</div></div>`
+          ? `<div class="cell result good" aria-live="polite"><strong>Тендер виграно: ${sum} більше за ${T[id].tender}</strong><div>Можеш збудувати фабрику за ${M(price)}. Вона приноситиме ${M(T[id].income)} щокола, починаючи з наступного.</div>${can ? '' : `<div>На рахунку лише ${M(S.cash)}. Спершу продай щось гравцям або відмовся.</div>`}</div>`
           : `<div class="cell result bad" aria-live="polite"><strong>Тендер програно: випало ${sum}</strong><div>Треба було більше за ${T[id].tender}. Нічого не платиш, хід закінчено.</div></div>`;
-        btn = win ? main(`Збудувати за ${M(price)}`, 'build', id) + plain('Не будувати', 'home') : main('Готово', 'home');
+        btn = win ? (can ? main(`Збудувати за ${M(price)}`, 'build', id) : '') + plain('Не будувати', 'pass', T[id].name + ': без фабрики') : main('Готово', 'pass', T[id].name + ': тендер програно');
       } else body += `<p>Має випасти більше за ${T[id].tender}. Імідж тут не додається.</p>`;
     }
     return `<main>${top('Тендер')}
-      <div class="stack"><h2>Країна</h2><div class="three">${Object.keys(T).map((k) => `<button class="choice" ${act('country', k)} aria-pressed="${id === k}"><b>${T[k].name}</b><span>${S.tenders.includes(k) ? 'твоя' : tenderOwner(k) ? 'зайнято' : 'тендер ' + T[k].tender}</span></button>`).join('')}</div></div>
+      <div class="stack"><h2>Країна</h2><div class="three">${Object.keys(T).map((k) => { const o = tenderOwner(k); return `<button class="choice" ${act('country', k)} aria-pressed="${id === k}"><b>${T[k].name}</b><span>${S.tenders.includes(k) ? 'твоя' : o ? dot(PIECES[o.color].bg) + 'зайнято' : 'тендер ' + T[k].tender}</span></button>`; }).join('')}</div></div>
       ${inRoom() ? '' : '<p class="muted">Якщо тут уже фабрика іншого гравця, просто пропусти хід.</p>'}${body}<div class="push stack">${btn}</div></main>`;
   };
 
-  V.income = () => `<main>${top('Дохід із тендерів')}${S.tenders.length
-    ? `<p>Проходиш через свою країну або стаєш на неї – бери дохід із банку. У тому ході, коли тендер виграно, доходу немає.</p>
-       <div class="cell">${S.tenders.map((id) => `<div class="row" style="min-height:60px"><span class="n" style="font-size:18px">${T[id].name}</span><b class="sum">${M(T[id].income)}</b></div>`).join('')}</div>`
-    : '<p>У тебе ще немає тендерів. Виграй його на клітинці з прапором країни.</p>'}<div class="push">${main('Готово', 'home')}</div></main>`;
+  V.income = () => {
+    const stop = incomeLock();
+    return `<main>${top('Дохід із тендерів')}${S.tenders.length
+      ? `<p>Проходиш через свою країну або стаєш на неї – бери дохід. У тому ході, коли фабрику збудовано, доходу немає.</p>${stop ? why(stop + ' Дохід беруть у свій хід, коли проходять через країну.') : ''}
+         <div class="cell">${S.tenders.map((id) => `<div class="row" style="min-height:68px"><span class="n" style="font-size:18px">${T[id].name}</span>${stop ? `<b class="sum">${M(T[id].income)}</b>` : gotIncome(id) ? '<span class="muted">уже враховано</span>' : `<button class="step" style="padding:0 12px" ${act('income', id)}>+${M(T[id].income)}</button>`}</div>`).join('')}</div>`
+      : '<p>У тебе ще немає тендерів. Виграй його на клітинці з прапором країни.</p>'}</main>`;
+  };
 
-  V.client = () => `<main>${top('Клієнт')}${S.product ? `
+  V.client = () => {
+    const stop = cellLock(), list = others();
+    if (stop) return `<main>${top('Продукт')}<div class="cell pad"><h2>Вироблено на суму</h2><div class="sum">${M(S.product)}</div></div>${why(stop + ' Продати продукт можна у свій хід, на клітинці «Клієнт».')}</main>`;
+    if (!S.product) return `<main>${top('Клієнт')}<p>Продукту зараз немає, тож продавати нічого. Виробити його можна на клітинці підприємства, якщо маєш його акції.</p><div class="push">${main('Готово', 'pass', 'Клієнт: немає продукту')}</div></main>`;
+    return `<main>${top('Клієнт')}
       <p>Візьми верхню картку з колоди «Клієнт». Якщо на ній твій номер ${S.num}, бери ще одну.</p>
       <div class="cell pad"><h2>Гравець із цим номером платить тобі</h2><div style="font-size:44px;line-height:50px;font-weight:700">${M(S.product)}</div><p>Продається весь продукт з усіх підприємств. Потім перетасуй колоду «Клієнт».</p></div>
-      ${others().length ? `<div class="stack"><h2>Хто на картці</h2><div class="two">${others().map((p) => `<button class="choice" ${act('payer', p.num)} aria-pressed="${ui.payer === p.num}"><b>${p.num}</b><span>${esc(p.name)}</span></button>`).join('')}</div><p class="muted">Якщо номер на картці не грає, бери наступну.</p></div>` : ''}${err()}
-      <div class="push stack">${main(others().length ? 'Продати цьому клієнту' : 'Продано, гроші отримано', 'sell')}${plain('Не зараз', 'home')}</div>`
-    : `<p>Продукту зараз немає, тож продавати нічого. Виробити його можна на клітинці підприємства, якщо маєш його акції.</p><div class="push">${main('Готово', 'home')}</div>`}</main>`;
+      ${list.length ? `<div class="stack"><h2>Хто на картці</h2><div class="two">${list.map((p) => `<button class="choice" ${act('payer', p.num)} aria-pressed="${ui.payer === p.num}"><b>${p.num}</b><span>${esc(p.name)}</span></button>`).join('')}</div><p class="muted">Якщо номер на картці не грає, бери наступну.</p></div>` : ''}${err()}
+      <div class="push stack">${main(list.length ? 'Продати цьому клієнту' : 'Продати', 'sell')}</div></main>`;
+  };
 
   V.image = (arg) => {
-    const c = R.IMAGE_CARDS[arg];
+    const c = R.IMAGE_CARDS[arg], no = plain('Відмовитися', 'pass', 'Картка «Імідж»: відмова');
     if (!c) {
       return `<main>${top('Картка «Імідж»')}<p>Візьми верхню картку й обери її тут. Від картки можна відмовитися.</p>
         <div class="cell">${R.IMAGE_CARDS.map((x, i) => `<button class="row" ${act('swap', 'image/' + i)}><span class="n">${x.name}</span><span class="muted" style="white-space:nowrap">${M(x.price)}</span><span class="c">+${x.image}</span></button>`).join('')}</div>
-        <div class="push">${plain('Відмовитися', 'home')}</div></main>`;
+        <div class="push">${no}</div></main>`;
     }
-    const inner = S.ring === 'inner';
+    const debt = R.imageDebt(S, arg), inner = S.ring === 'inner';
     return `<main>${top('Картка «Імідж»')}
-      <div class="cell pad"><h2 style="font-size:22px;line-height:28px">${c.name}</h2><div class="sum">Заплати банку ${M(c.price)}</div><p>Імідж: ${R.signed(S.image)} → ${R.signed(S.image + c.image)}</p></div>
-      ${ui.short ? `<div class="stack"><label for="sum">Скільки з цієї суми взяти в борг, €</label><input id="sum" data-f="sum" inputmode="numeric" autocomplete="off" value="${esc(ui.sum)}"><p class="muted">На внутрішньому колі імідж через цей борг не згорає.</p></div>` : ''}${err()}
-      <div class="push stack">${main(ui.short ? 'Записати з боргом' : 'Заплачено, записати', 'imageCard', arg)}${inner && !ui.short ? plain('Не вистачає грошей', 'short', c.price) : ''}${plain('Відмовитися', 'home')}</div></main>`;
+      <div class="cell pad"><h2 style="font-size:22px;line-height:28px">${c.name}</h2><div class="sum">Ціна ${M(c.price)}</div><p>Імідж: ${R.signed(S.image)} → ${R.signed(S.image + c.image)}</p></div>
+      <p>На рахунку ${M(S.cash)}. ${!debt ? '' : inner ? `Решту, ${M(debt)}, буде взято в борг. На внутрішньому колі імідж через цей борг не згорає.` : 'Цього не вистачає, а в борг картку беруть лише на внутрішньому колі.'}</p>
+      <div class="push stack">${debt && !inner ? '' : main(debt ? 'Заплатити з боргом' : `Заплатити ${M(c.price)}`, 'imageCard', arg)}${no}</div></main>`;
   };
 
-  V.chance = () => `<main>${top('Випадок')}<p style="font-size:18px;line-height:26px">Візьми верхню картку. Якщо на ній сума з мінусом, заплати її банку. Якщо з плюсом, візьми стільки з банку.</p>
-    <p>Картки «Випадок» змінюють лише гроші, тож записувати нічого не треба.</p>
-    <div class="push stack">${main('Готово', 'home')}${plain('Не вистачає грошей', 'swap', 'debt')}</div></main>`;
+  V.chance = (arg) => {
+    const c = R.CHANCE_CARDS[arg], signed = (n) => (n > 0 ? '+' : '') + M(n);
+    if (!c) {
+      return `<main>${top('Випадок')}<p>Візьми верхню картку й обери її тут.</p>
+        <div class="cell">${R.CHANCE_CARDS.map((x, i) => `<button class="row" ${act('swap', 'chance/' + i)}><span class="n">${x.name}</span><b style="white-space:nowrap">${signed(x.sum)}</b></button>`).join('')}</div></main>`;
+    }
+    const after = S.cash + c.sum;
+    return `<main>${top('Випадок')}
+      <div class="cell pad"><h2 style="font-size:22px;line-height:28px">${c.name}</h2><div class="sum">${signed(c.sum)}</div><p>Гроші: ${M(S.cash)} → ${M(after)}</p></div>
+      ${after < 0 ? `<p>Не вистачить ${M(-after)}. Після запису можна буде продати щось гравцям або взяти борг.</p>` : ''}
+      <div class="push">${main('Записати', 'chanceCard', arg)}</div></main>`;
+  };
+
+  V.casino = () => {
+    if (S.debt || S.cash <= 0) return simple('Казино', S.debt ? 'У тебе є борг, тому грати в казино не можна.' : 'На рахунку немає грошей на ставку.', main('Готово', 'pass', 'Казино'));
+    const seg = (v, text) => `<button ${act('set', 'bet:' + v)} aria-pressed="${ui.bet === v}">${text}</button>`;
+    const win = ui.bet && ui.d ? (ui.d % 2 ? 'odd' : 'even') === ui.bet : null;
+    return `<main>${top('Казино')}<p>На рахунку ${M(S.cash)}. Спершу назви ставку, а тоді банкір кидає один кубик.</p>
+      <div class="stack"><label for="sum">Ставка, €</label><input id="sum" data-f="sum" inputmode="numeric" autocomplete="off" value="${esc(ui.sum || '')}"></div>
+      <div class="seg">${seg('even', 'Парне')}${seg('odd', 'Непарне')}</div>
+      <div class="stack"><h2>Що випало</h2>${dice('d', 'Кубик')}</div>
+      ${win === null ? '' : `<div class="cell result ${win ? 'good' : 'bad'}" aria-live="polite"><strong>${win ? 'Виграш' : 'Програш'}</strong><div>${win ? 'Ставка лишається в тебе, і ще стільки ж додається.' : 'Ставка йде в банк.'}</div></div>`}${err()}
+      <div class="push stack">${win === null ? '' : main('Записати результат', 'casino')}${plain('Не грати', 'pass', 'Казино: без гри')}</div></main>`;
+  };
+
+  // Лише для гри без зв'язку: наприклад, ти клієнт іншого гравця.
+  V.cash = () => {
+    ui.dir = ui.dir || 'out';
+    const seg = (v, text) => `<button ${act('set', 'dir:' + v)} aria-pressed="${ui.dir === v}">${text}</button>`;
+    return `<main>${top('Гроші')}<div class="cell facts"><div><span>На рахунку</span><b>${M(S.cash)}</b></div></div>
+      <div class="seg">${seg('out', 'Заплатити')}${seg('in', 'Отримати')}</div>
+      <div class="stack"><label for="sum">Сума, €</label><input id="sum" data-f="sum" inputmode="numeric" autocomplete="off" value="${esc(ui.sum || '')}"></div>${err()}
+      <div class="push">${main('Записати', 'cashSave')}</div></main>`;
+  };
 
   const simple = (title, text, btn) => `<main>${top(title)}<div class="cell result"><div style="font-size:20px;line-height:28px">${text}</div></div><div class="push">${btn}</div></main>`;
   const delta = (title, d, name) => simple(title, `Імідж: ${R.signed(S.image)} → ${R.signed(S.image + d)}`, main('Записати', 'delta', d + ':' + name));
-  V.bonus = () => simple('Премія', R.bonus(S) ? `Візьми з банку <b>${M(R.bonus(S))}</b>: ${S.image} × ${M(500)}.` : 'Імідж 0 або нижчий, тому премії немає.', main('Готово', 'home'));
-  V.casino = () => simple('Казино', S.debt ? 'У тебе є борг, тому грати в казино не можна.' : 'Постав гроші на парне або непарне. Банкір кидає один кубик. Вгадав – забери ставку і ще стільки ж. Ні – ставка йде в банк. Можна й не грати.', main('Готово', 'home'));
+  V.bonus = () => { const sum = R.bonus(S); return simple('Премія', sum ? `На рахунок прийде <b>${M(sum)}</b>: ${S.image} × ${M(500)}.` : 'Імідж 0 або нижчий, тому премії немає.', sum ? main(`Отримати ${M(sum)}`, 'bonus') : main('Готово', 'pass', 'Премія')); };
   V.pr = () => delta('Чорний PR', -2, 'Чорний PR');
   V.plus = () => delta('+1 Імідж', 1, 'Клітинка «+1 Імідж»');
   V.startcell = () => delta('Старт', 1, 'Клітинка «Старт»');
@@ -435,14 +560,14 @@
       if (c.needImage) out.push(`ще ${c.needImage} іміджу`);
       return out.length ? 'Потрібно ' + out.join(' і ') : 'Можна залучити';
     };
-    const max = R.maxVotes(S);
-    return `<main>${top('Рада директорів')}
+    const max = R.maxVotes(S), stop = cellLock(), noVote = cellLock('election');
+    return `<main>${top('Рада директорів')}${stop ? why(stop + ' Залучати директорів і проводити вибори можна у свій хід, на цій клітинці.') : ''}
       <section class="cell">${band('Залучити директора', C.council, 'одного за хід')}
-        ${free.map((id) => { const ok = R.canAttract(S, id).ok && !directorOwner(id); return `<div class="row" style="min-height:64px"><span class="n">${E[id].name}<br><span class="muted">${reason(id)}</span></span>${ok ? `<button class="step" style="padding:0 12px" ${act('attract', id)}>Залучити</button>` : `<b>× ${E[id].power}</b>`}</div>`; }).join('') || '<div class="row">Усі директори вже твої</div>'}</section>
+        ${free.map((id) => { const ok = R.canAttract(S, id).ok && !directorOwner(id) && !stop; return `<div class="row" style="min-height:64px"><span class="n">${E[id].name}<br><span class="muted">${reason(id)}</span></span>${ok ? `<button class="step" style="padding:0 12px" ${act('attract', id)}>Залучити</button>` : `<b>× ${E[id].power}</b>`}</div>`; }).join('') || '<div class="row">Усі директори вже твої</div>'}</section>
       ${inRoom() ? '' : '<p class="muted">Залучити можна лише директора, картка якого ще в колоді.</p>'}
       <section class="cell pad"><h2>Вибори генерального директора</h2>
         <p>${!S.directors.length ? 'Спершу потрібен хоча б один директор.' : `Твоїх директорів: ${S.directors.length}. Найбільше можна набрати ${max} ${voteWord(max)}, а треба ${R.VOTES}.${max < R.VOTES ? ' Перемогти з такими директорами неможливо.' : ''}`}</p>
-        ${max >= R.VOTES ? main('Провести вибори', 'go', 'election') : ''}</section></main>`;
+        ${max >= R.VOTES && !noVote ? main('Провести вибори', 'go', 'election') : ''}</section>${stop ? '' : plain('Нічого не робити', 'pass', 'Рада директорів')}</main>`;
   };
 
   V.election = () => {
@@ -457,17 +582,18 @@
   };
 
   V.debt = () => {
-    ui.mode = ui.mode || (S.debt ? 'repay' : 'take');
-    const take = ui.mode === 'take', seg = (m, t) => `<button ${act('mode', m)} aria-pressed="${ui.mode === m}">${t}</button>`;
-    return `<main>${top('Борг')}<div class="cell facts"><div><span>Зараз винен банку</span><b>${M(S.debt)}</b></div></div>
-      <div class="seg">${seg('take', 'Узяти')}${seg('repay', 'Погасити')}</div>
-      ${take ? `<p>Спершу запропонуй свої акції іншим гравцям. Якщо ніхто не купує, бери в борг.</p>
-        <div class="stack"><label for="sum">Сума боргу, €</label><input id="sum" data-f="sum" inputmode="numeric" autocomplete="off" value="${esc(ui.sum || '')}"></div>
-        <p>Фішка повернеться на «Старт» внутрішнього кола, імідж стане 0. Акції та продукт залишаться.</p>${err()}
-        <div class="push stack">${main('Узяти в борг', 'take')}${plain('Продати акції гравцеві', 'swap', 'trade')}</div>`
-      : S.debt ? `<div class="stack"><label for="sum">Скільки повертаєш, €</label><input id="sum" data-f="sum" inputmode="numeric" autocomplete="off" value="${esc(ui.sum || '')}"></div>${err()}
-        <div class="push stack">${main('Погасити цю суму', 'repay')}${plain(`Погасити все: ${M(S.debt)}`, 'repayAll')}</div>`
-      : `<p>Боргу немає.</p><div class="push">${main('Готово', 'home')}</div>`}</main>`;
+    const head = `${top('Гроші та борг')}<div class="cell facts"><div><span>На рахунку</span><b>${M(S.cash)}</b></div><div><span>Борг банку</span><b>${M(S.debt)}</b></div></div>`;
+    if (S.cash < 0) {
+      return `<main>${head}<div class="cell result bad"><strong>Не вистачає ${M(-S.cash)}</strong><div>Спершу запропонуй свої акції чи тендери іншим гравцям. Якщо ніхто не купує, бери в борг.</div></div>
+        <p>Через борг фішка повертається на «Старт» внутрішнього кола, а імідж стає 0. Акції та продукт залишаються.</p>
+        <div class="push stack">${plain('Продати щось гравцеві', 'go', 'trade')}${main(`Узяти в борг ${M(-S.cash)}`, 'take')}</div></main>`;
+    }
+    const max = Math.min(S.debt, S.cash);
+    if (!S.debt) return `<main>${head}<p>Боргу немає. Узяти його можна, лише коли треба платити, а грошей на рахунку не вистачає. Тоді застосунок сам це запропонує.</p><div class="push">${main('Готово', 'home')}</div></main>`;
+    if (!max) return `<main>${head}<p>Щоб погасити борг, потрібні гроші на рахунку.</p><div class="push">${main('Готово', 'home')}</div></main>`;
+    return `<main>${head}<p>Погасити борг можна будь-коли. Поки він є, не можна вийти на зовнішнє коло й грати в казино.</p>
+      <div class="stack"><label for="sum">Скільки повертаєш, €</label><input id="sum" data-f="sum" inputmode="numeric" autocomplete="off" value="${esc(ui.sum || '')}"></div>${err()}
+      <div class="push stack">${main('Погасити цю суму', 'repay')}${plain(`Погасити ${max === S.debt ? 'все' : 'скільки можна'}: ${M(max)}`, 'repayAll', max)}</div></main>`;
   };
 
   V.trade = () => {
@@ -478,38 +604,39 @@
     if (inRoom() && !list.length) return `<main>${top('Торгівля з гравцем')}<p>До гри ще ніхто не приєднався.</p><div class="push">${main('Показати код гри', 'swap', 'players')}</div></main>`;
     ui.with = partner ? partner.num : 0;
     const pool = inRoom() ? (!partner ? [] : shares ? Object.keys(E).filter((id) => seller.shares[id] > 0) : seller.tenders)
-      : shares ? Object.keys(E).filter((id) => (sell ? S.shares[id] : R.maxBuy(S, id)) > 0)
+      : shares ? Object.keys(E).filter((id) => (sell ? S.shares[id] : Math.min(R.maxBuy(S, id), R.affordable(S, id))) > 0)
       : sell ? S.tenders : Object.keys(T).filter((id) => !S.tenders.includes(id));
     if (!pool.includes(ui.item)) ui.item = '';
     let deal = '', btn = '';
     if (ui.item) {
       let price;
       if (shares) {
-        const max = sell ? S.shares[ui.item] : inRoom() ? partner.shares[ui.item] : R.maxBuy(S, ui.item);
+        const max = sell ? S.shares[ui.item] : Math.min(inRoom() ? partner.shares[ui.item] : R.maxBuy(S, ui.item), R.affordable(S, ui.item));
         ui.n = Math.min(ui.n || 1, max);
         price = ui.n * E[ui.item].share;
-        deal = `<section class="cell pad"><h2>Кількість акцій</h2>${stepper('n', ui.n, 1, max, [10, 1])}<p>Ціна однієї: ${M(E[ui.item].share)}</p></section>`;
+        deal = !max ? '' : `<section class="cell pad"><h2>Кількість акцій</h2>${stepper('n', ui.n, 1, max, [10, 1])}<p>Ціна однієї: ${M(E[ui.item].share)}</p></section>`;
       } else price = R.tenderPrice(ui.item);
-      btn = main((inRoom() ? 'Запропонувати за ' : sell ? 'Продати за ' : 'Купити за ') + M(price), 'trade');
+      if (!price || (!sell && price > S.cash)) deal = '<p class="err">На рахунку не вистачає грошей на цю покупку.</p>';
+      else btn = main((inRoom() ? 'Запропонувати за ' : sell ? 'Продати за ' : 'Купити за ') + M(price), 'trade');
     }
     return `<main>${top('Торгівля з гравцем')}
       <div class="seg">${seg('side', ui.side, 'sell', 'Продаю')}${seg('side', ui.side, 'buy', 'Купую')}</div>
       <div class="seg">${seg('kind', ui.kind, 'shares', 'Акції')}${seg('kind', ui.kind, 'tender', 'Тендер')}</div>
-      ${list.length ? `<div class="stack"><h2>З ким</h2><div class="two">${list.map((p) => `<button class="choice" ${act('with', p.num)} aria-pressed="${ui.with === p.num}"><b style="font-size:16px">${esc(p.name)}</b></button>`).join('')}</div></div>` : ''}
+      ${list.length ? `<div class="stack"><h2>З ким</h2><div class="two">${list.map((p) => `<button class="choice" ${act('with', p.num)} aria-pressed="${ui.with === p.num}"><b style="font-size:16px">${esc(p.name)}</b><span>на рахунку ${M(p.cash)}</span></button>`).join('')}</div></div>` : ''}
       ${pool.length ? `<div class="two">${pool.map((id) => `<button class="choice" ${act('item', id)} aria-pressed="${ui.item === id}"><b style="font-size:16px">${shares ? E[id].name : T[id].name}</b><span>${shares ? (inRoom() && !sell ? `має ${partner.shares[id]}` : `у тебе ${S.shares[id]}`) : M(R.tenderPrice(id))}</span></button>`).join('')}</div>`
         : `<p>${inRoom() && !partner ? 'Обери гравця.' : inRoom() && !sell ? `Гравець ${esc(partner.name)} не має що продати.` : shares ? 'У тебе немає акцій на продаж.' : sell ? 'У тебе немає тендерів на продаж.' : 'Усі тендери вже твої.'}</p>`}
       ${deal}<p class="muted">Ціна завжди та, за яку придбано. ${inRoom() ? 'Інший гравець побачить пропозицію у своєму телефоні.' : 'Інший гравець має записати те саме у своєму телефоні.'}</p>${err()}<div class="push">${btn}</div></main>`;
   };
 
   V.edit = () => {
-    if (!ui.draft) ui.draft = { image: S.image, product: S.product, debt: S.debt, shares: Object.assign({}, S.shares), tenders: S.tenders.slice(), directors: S.directors.slice(), ring: S.ring };
+    if (!ui.draft) ui.draft = { cash: S.cash, image: S.image, product: S.product, debt: S.debt, shares: Object.assign({}, S.shares), tenders: S.tenders.slice(), directors: S.directors.slice(), ring: S.ring };
     const d = ui.draft;
     ui.image = ui.image === undefined ? d.image : ui.image;
     const field = (key, name, value) => `<div class="inrow"><label for="f_${key}">${name}</label><input id="f_${key}" data-d="${key}" inputmode="numeric" autocomplete="off" value="${esc(value)}"></div>`;
     const toggles = (kind, dict) => `<div class="two">${Object.keys(dict).map((id) => `<button class="choice" style="min-height:48px" ${act('toggle', kind + ':' + id)} aria-pressed="${d[kind].includes(id)}"><span style="font-size:16px">${dict[id].name}</span></button>`).join('')}</div>`;
-    return `<main>${top('Виправити вручну')}
+    return `<main>${top('Виправити вручну')}${inRoom() ? '<p>Лише для виправлення помилок. Інші гравці отримають сповіщення.</p>' : ''}
       <section class="cell pad"><h2>Імідж</h2>${stepper('image', ui.image, -99, 99, [1])}</section>
-      <section class="cell pad">${field('product', 'Продукт, €', d.product)}${field('debt', 'Борг, €', d.debt)}</section>
+      <section class="cell pad">${field('cash', 'Гроші, €', d.cash)}${field('product', 'Продукт, €', d.product)}${field('debt', 'Борг, €', d.debt)}</section>
       <section class="cell pad"><h2>Акції</h2>${Object.keys(E).map((id) => field('s_' + id, E[id].name, d.shares[id])).join('')}</section>
       <section class="stack"><h2>Тендери</h2>${toggles('tenders', T)}</section>
       <section class="stack"><h2>Директори</h2>${toggles('directors', E)}</section>
@@ -518,7 +645,7 @@
   };
 
   V.history = () => `<main><h1>Історія</h1>
-    <button class="btn small" ${act('undo')} ${S.log.length ? '' : 'disabled'}>${I_UNDO}Скасувати останню дію</button>
+    <button class="btn small" ${act('undo')} ${canUndo() ? '' : 'disabled'}>${I_UNDO}Скасувати останню дію</button>${inRoom() ? '<p class="muted">Скасувати можна, доки хід не передано далі. Торгівлю й оплату між гравцями скасувати не можна.</p>' : ''}
     <div class="two"><button class="btn small" ${act('go', 'edit')}>Виправити</button><button class="btn small" ${act('go', 'new')}>Нова гра</button></div>
     ${S.log.length ? `<div class="cell">${S.log.map((e) => `<div class="entry"><i style="background:${e.color}"></i><div><b>${esc(e.title)}</b>${e.lines.map((l) => `<span>${esc(l)}</span>`).join('')}</div></div>`).join('')}</div>` : '<p class="muted">Тут з’являтимуться всі зміни у твоїй картці.</p>'}
 </main>`;
@@ -529,26 +656,44 @@
     return `<main><div class="cell pad" style="gap:4px;text-align:center"><h2>Код гри</h2><div style="font-size:38px;line-height:48px;font-weight:700;letter-spacing:1px;white-space:nowrap">${showCode(S.net.room)}</div>
         <p class="${linked ? 'muted' : 'err'}">${linked ? 'Зв’язок є' : 'Немає зв’язку, пробую з’єднатися…'}</p></div>
       ${list.length < 5 ? (list.length ? plain : main)('Запросити', 'invite') : ''}
+      ${turnControl()}
       ${list.length ? '' : '<p>Надішли посилання або скажи код. З кодом на іншому телефоні обирають «За кодом».</p>'}
       ${list.map((p) => `<div class="cell"><div class="band" style="background:${PIECES[p.color].bg};color:${PIECES[p.color].fg};text-transform:none;font-size:18px"><span>${p.num}. ${esc(p.name)}</span><small>${p.ring === 'outer' ? 'зовнішнє коло' : 'внутрішнє коло'}</small></div>
-        <div style="padding:10px;display:flex;flex-direction:column;gap:4px">${line('Імідж', R.signed(p.image))}${line('Продукт', M(p.product))}${p.debt ? line('Борг', M(p.debt)) : ''}
+        <div style="padding:10px;display:flex;flex-direction:column;gap:4px">${line('Гроші', M(p.cash))}${line('Імідж', R.signed(p.image))}${line('Продукт', M(p.product))}${p.debt ? line('Борг', M(p.debt)) : ''}
         ${Object.keys(E).filter((id) => p.shares[id]).map((id) => line(E[id].name, p.shares[id] + ' ' + shareWord(p.shares[id]))).join('')}
         ${p.tenders.length ? line('Тендери', p.tenders.map((id) => T[id].name).join(', ')) : ''}${p.directors.length ? line('Директори', p.directors.map((id) => E[id].name).join(', ')) : ''}</div></div>`).join('')}
       <div class="push">${plain('Торгувати', 'go', 'trade')}</div></main>`;
   };
 
+  // Початок гри, а далі – запобіжник на випадок, коли той, хто ходить, відійшов.
+  function turnControl() {
+    const t = turn(), list = readPlayers(ROOM), over = S.won || list.some((p) => p.won);
+    if (over || list.length < 2) return '';
+    if (!t) {
+      ui.first = list.some((p) => p.num === ui.first) ? ui.first : list[0].num;
+      return `<section class="cell pad"><h2>Хто ходить перший?</h2><p>За правилами це той, у кого на кубику випало найбільше. Далі ходять за номерами.</p>
+        <div class="two">${list.map((p) => `<button class="choice" ${act('first', p.num)} aria-pressed="${ui.first === p.num}"><b style="font-size:16px">${p.num}. ${esc(p.name)}</b></button>`).join('')}</div>${main('Почати гру', 'startGame')}</section>`;
+    }
+    if (t.p === S.num) return turnBar();
+    const who = esc(playerName(t.p));
+    return turnBar() + (ui.skip === t.n ? `<div class="cell pad"><p>Передати хід далі без гравця ${who}? Роби це, лише якщо телефон гравця недоступний.</p>${main('Так, передати хід', 'skipYes')}${plain('Ні', 'set', 'skip:')}</div>`
+      : `<button class="btn small" ${act('skip')}>${who} не відповідає</button>`);
+  }
+
   // Вікно з пропозицією, на яку треба відповісти, поверх будь-якого екрана.
   function modalHtml() {
-    const list = openOffers(), inbox = list.find((o) => o.to === S.num), o = inbox || list.find((x) => x.from === S.num && x.kind !== 'pay');
-    if (!o) return '';
-    const who = esc(playerName(inbox ? o.from : o.to)), box = (title, body) => `<div class="cell pad" role="dialog" aria-modal="true" aria-label="${title}"><h2 style="font-size:22px;line-height:28px">${title}</h2>${body}</div>`;
-    if (o.kind === 'pay') {
-      return box(`Ти клієнт. Заплати гравцеві ${who}`, `<div class="sum" style="font-size:40px;line-height:46px">${M(o.sum)}</div>${main('Заплачено', 'answer', o.id + ':yes')}${plain('Не вистачає грошей', 'answer', o.id + ':debt')}`);
+    const list = openOffers(), inbox = list.find((o) => o.to === S.num), o = inbox || list.find((x) => x.from === S.num);
+    if (!o && !notice) return '';
+    const box = (title, body) => `<div class="cell pad" role="dialog" aria-modal="true" aria-label="${title}"><h2 style="font-size:22px;line-height:28px">${title}</h2>${body}</div>`;
+    if (!o) {
+      return box('Ти клієнт', `<p>Продукт продає ${esc(notice.who)}. З твого рахунку списано:</p><div class="sum" style="font-size:40px;line-height:46px">${M(notice.sum)}</div>
+        <p>${S.cash < 0 ? `Не вистачає ${M(-S.cash)}. Продай щось гравцям або візьми борг.` : `На рахунку лишилося ${M(S.cash)}.`}</p>${main(S.cash < 0 ? 'Покрити нестачу' : 'Зрозуміло', 'noticed')}`);
     }
+    const who = esc(playerName(inbox ? o.from : o.to));
     const what = `<div class="sum">${o.kind === 'shares' ? `${E[o.item].name}: ${o.n} ${shareWord(o.n)}` : `Тендер: ${T[o.item].name}`}</div><p>Ціна ${M(R.offerPrice(o))}</p>`;
     if (!inbox) return box(`Чекаємо на відповідь: ${who}`, what + plain('Скасувати пропозицію', 'answer', o.id + ':cancel'));
-    const sells = R.offerSells(o, S.num), can = !sells || R.canGive(S, o);
-    return box(sells ? `${who} хоче купити в тебе` : `${who} продає тобі`, what + (can ? main(sells ? 'Продати' : 'Купити', 'answer', o.id + ':yes') : '<p class="err">У тебе вже стільки немає.</p>') + plain('Відмовитися', 'answer', o.id + ':no'));
+    const sells = R.offerSells(o, S.num), can = sells ? R.canGive(S, o) : S.cash >= R.offerPrice(o);
+    return box(sells ? `${who} хоче купити в тебе` : `${who} продає тобі`, what + (can ? main(sells ? 'Продати' : 'Купити', 'answer', o.id + ':yes') : `<p class="err">${sells ? 'У тебе вже стільки немає.' : `На рахунку лише ${M(S.cash)}.`}</p>`) + plain('Відмовитися', 'answer', o.id + ':no'));
   }
   let modalNow = '';
   function renderModal() {
@@ -568,12 +713,37 @@
     swap: (v) => swap(v),
     home: () => swap('card'),
     back: () => { if (window.history.length > 1) window.history.back(); else swap('card'); },
-    undo: () => { if (!S.log.length) return; if (S.log[0].lock) return toast('Торгівлю з гравцем не можна скасувати. Проведіть зворотну.'); const t = S.log[0].title; S = R.undo(S); save(); ui = {}; render(); toast('Скасовано: ' + t); },
+    undo: () => { if (!canUndo()) return; const t = S.log[0].title; S = R.undo(S); save(); ui = {}; render(); toast('Скасовано: ' + t); },
     color: (v) => { ui.color = v; render(); },
     how: (v) => { ui.how = v; ui.err = ''; ui.resume = false; render(); },
     payer: (v) => { ui.payer = Number(v); ui.err = ''; render(); },
     with: (v) => { ui.with = Number(v); ui.item = ''; render(); },
-    short: (v) => { ui.short = true; ui.sum = v; render(); },
+    set: (v) => { const i = v.indexOf(':'); ui[v.slice(0, i)] = v.slice(i + 1); ui.err = ''; render(); },
+    first: (v) => { ui.first = Number(v); render(); },
+    startGame: () => {
+      const first = { n: 1, p: ui.first };
+      wait(Sync.put(S.net.room, 'turn', first).then((ok) => {
+        if (!ok) return Sync.reopen();
+        ROOM = Object.assign({}, ROOM, { turn: first });
+        swap('card');
+      }));
+    },
+    endTurn: () => {
+      const t = turn();
+      if (!t || !myTurn()) return render();
+      if (S.cash < 0) { toast('Спершу покрий нестачу грошей.'); return swap('debt'); }
+      // Спершу свіжа картка, тоді хід: наступний гравець має бачити все, що щойно змінилося.
+      wait(Sync.put(S.net.room, 'players/p' + S.num, publicCard(S)).then((ok) => ok && passTurn(t)).then((ok) => {
+        if (!ok) return Sync.reopen();
+        swap('card'); toast('Хід передано. ' + (myTurn() ? 'Знову ходиш ти.' : 'Ходить ' + playerName(turn().p) + '.'));
+      }));
+    },
+    skip: () => { ui.skip = turnN(); render(); },
+    skipYes: () => wait(passTurn(turn()).then((ok) => { if (!ok) Sync.reopen(); ui = {}; render(); })),
+    noticed: () => { notice = null; renderModal(); if (S.cash < 0) swap('debt'); },
+    pass: (v) => play(R.pass(S, v), 'pass'),
+    // Чужа фабрика: робити тут нічого, тож у спільній грі хід одразу переходить далі.
+    skipCell: (v) => { play(R.pass(S, v), 'pass'); if (inRoom()) A.endTurn(); },
     die: (v) => { const p = v.split(':'); ui[p[0]] = Number(p[1]); render(); },
     step: (v) => { const p = v.split(':'), n = p.slice(1).map(Number); ui[p[0]] = Math.max(n[1], Math.min(n[2], ui[p[0]] + n[0])); render(); },
     deal: (v) => { ui.deal = Number(v); render(); },
@@ -616,60 +786,96 @@
       const [id, reply] = v.split(':'), o = openOffers().find((x) => x.id === id);
       if (!o) return renderModal();
       document.querySelectorAll('#modal button').forEach((b) => { b.disabled = true; });
-      Sync.put(S.net.room, `offers/${id}/status`, reply === 'debt' ? 'yes' : reply).then((ok) => {
+      wait(Sync.put(S.net.room, `offers/${id}/status`, reply).then((ok) => {
         if (!ok) { toast('На цю пропозицію вже є відповідь.'); return Sync.reopen(); }
-        ROOM = Object.assign({}, ROOM, { offers: Object.assign({}, ROOM.offers, { [id]: Object.assign({}, ROOM.offers[id], { status: reply === 'debt' ? 'yes' : reply }) }) });
+        ROOM = Object.assign({}, ROOM, { offers: Object.assign({}, ROOM.offers, { [id]: Object.assign({}, ROOM.offers[id], { status: reply }) }) });
         settle(); render();
-        if (reply === 'debt') { swap('debt'); ui.mode = 'take'; ui.sum = String(o.sum); render(); }
-      }).catch(() => { modalNow = ''; renderModal(); toast('Немає зв’язку. Спробуй ще раз.'); });
+      })).then(() => { modalNow = ''; renderModal(); });
     },
     img: (v) => { S = R.addImage(S, Number(v), 'Імідж змінено вручну', C.image, 'img'); save(); render(); },
-    delta: (v) => { const i = v.indexOf(':'); done(R.addImage(S, Number(v.slice(0, i)), v.slice(i + 1), v[0] === '-' ? C.pr : C.image)); },
-    buy: (id) => done(R.buyShares(S, id, ui.n, taken(id))),
-    produce: (id) => done(R.produce(S, id)),
+    delta: (v) => { const i = v.indexOf(':'); play(R.addImage(S, Number(v.slice(0, i)), v.slice(i + 1), v[0] === '-' ? C.pr : C.image), 'image'); },
+    buy: (id) => play(R.buyShares(S, id, ui.n, taken(id)), 'ent'),
+    produce: (id) => play(R.produce(S, id), 'ent'),
     sell: () => {
-      const sum = S.product;
-      if (others().length) {
-        if (!ui.payer) return fail('Обери, чий номер на картці.');
-        sendOffer({ from: S.num, to: ui.payer, kind: 'pay', sum }).catch(() => toast('Клієнт не отримав повідомлення. Скажи йому суму: ' + M(sum)));
-      }
-      done(R.sellProduct(S));
+      if (!others().length) return play(R.sellProduct(S), 'client');
+      if (!ui.payer) return fail('Обери, чий номер на картці.');
+      // Номер пропозиції залежить від ходу, тому двічі за хід продукт не продасться.
+      const id = 'pay' + String(turnN()).padStart(5, '0') + 'x' + S.num;
+      wait(sendOffer({ from: S.num, to: ui.payer, kind: 'pay', sum: S.product }, id).then(() => { settle(); swap('move'); }));
     },
-    dealFail: () => done(R.failDeal(S)),
-    decisiveFail: () => done(R.failDecisive(S)),
-    outer: () => done(R.goOuter(S)),
-    build: (id) => done(R.addTender(S, id)),
-    attract: (id) => done(R.attract(S, id)),
-    elect: () => { const r = {}; S.directors.forEach((id) => { r[id] = ui['r_' + id]; }); done(R.election(S, r)); },
-    imageCard: (v) => {
-      const price = R.IMAGE_CARDS[v].price, sum = ui.short ? readSum(ui.sum) : 0;
-      if (!(sum >= 0 && sum <= price)) return fail(`Борг може бути від 0 до ${M(price)}.`);
-      done(R.imageCard(S, Number(v), sum));
+    winDeal: (i) => play(R.winDeal(S, R.DEALS[i].income), 'deal'),
+    stay: (i) => play(R.winDeal(S, R.DECISIVE[i].income, true), 'deal'),
+    dealFail: () => play(R.failDeal(S), 'deal'),
+    decisiveFail: () => play(R.failDecisive(S), 'deal'),
+    outer: (i) => play(R.goOuter(S, R.DECISIVE[i].income), 'deal'),
+    build: (id) => { const next = R.build(S, id); play(next === S ? S : withIncome(next, id), 'tender'); },
+    landIncome: (id) => play(withIncome(R.income(S, id), id), 'tender'),
+    income: (id) => { if (!gotIncome(id)) done(withIncome(R.income(S, id), id), 'income'); },
+    attract: (id) => play(R.attract(S, id), 'attract'),
+    elect: () => { const r = {}; S.directors.forEach((id) => { r[id] = ui['r_' + id]; }); play(R.election(S, r), 'election', 'card'); },
+    imageCard: (v) => play(R.imageCard(S, Number(v)), 'image'),
+    chanceCard: (v) => play(R.chanceCard(S, Number(v)), 'chance'),
+    bonus: () => play(R.addCash(S, R.bonus(S), 'Премія', '#F07F4F'), 'bonus'),
+    casino: () => {
+      const n = readSum(ui.sum);
+      if (!(n > 0)) return fail('Впиши ставку цифрами.');
+      if (n > S.cash) return fail(`На рахунку лише ${M(S.cash)}.`);
+      play(R.casino(S, n, (ui.d % 2 ? 'odd' : 'even') === ui.bet), 'casino');
     },
-    take: () => { const n = readSum(ui.sum); if (!(n > 0)) return fail('Впиши суму боргу цифрами.'); done(R.takeDebt(S, n)); },
+    cashSave: () => { const n = readSum(ui.sum); if (!(n > 0)) return fail('Впиши суму цифрами.'); done(R.addCash(S, ui.dir === 'in' ? n : -n, ui.dir === 'in' ? 'Отримано гроші' : 'Заплачено')); },
+    take: () => done(R.takeDebt(S)),
     repay: () => {
       const n = readSum(ui.sum);
       if (!(n > 0)) return fail('Впиши суму цифрами.');
       if (n > S.debt) return fail(`Це більше за твій борг: ${M(S.debt)}.`);
+      if (n > S.cash) return fail(`На рахунку лише ${M(S.cash)}.`);
       done(R.repay(S, n));
     },
-    repayAll: () => done(R.repay(S, S.debt)),
-    trade: () => (inRoom() ? sendOffer({ from: S.num, to: ui.with, side: ui.side, kind: ui.kind, item: ui.item, n: ui.kind === 'shares' ? ui.n : 1 })
-      .catch(() => fail('Немає зв’язку. Спробуй ще раз.')) : done(ui.kind === 'shares' ? R.tradeShares(S, ui.item, ui.n, ui.side === 'sell') : R.tradeTender(S, ui.item, ui.side === 'sell'))),
+    repayAll: (v) => done(R.repay(S, Number(v))),
+    trade: () => (inRoom() ? wait(sendOffer({ from: S.num, to: ui.with, side: ui.side, kind: ui.kind, item: ui.item, n: ui.kind === 'shares' ? ui.n : 1 })
+      ) : done(ui.kind === 'shares' ? R.tradeShares(S, ui.item, ui.n, ui.side === 'sell') : R.tradeTender(S, ui.item, ui.side === 'sell'))),
     saveEdit: () => {
-      const d = ui.draft, product = readSum(d.product), debt = readSum(d.debt), shares = {};
-      if (Number.isNaN(product) || Number.isNaN(debt)) return fail('Продукт і борг треба вписати цифрами.');
+      const d = ui.draft, cash = /^-/.test(d.cash) ? -readSum(String(d.cash).slice(1)) : readSum(d.cash), product = readSum(d.product), debt = readSum(d.debt), shares = {};
+      if (Number.isNaN(cash) || Number.isNaN(product) || Number.isNaN(debt)) return fail('Гроші, продукт і борг треба вписати цифрами.');
       for (const id in E) { shares[id] = readSum(d.shares[id]); if (!(shares[id] <= 100)) return fail(`${E[id].name}: акцій може бути від 0 до 100.`); }
-      done(R.edit(S, { image: ui.image, product, debt, shares, tenders: d.tenders, directors: d.directors, ring: d.ring }));
+      const next = R.edit(S, { cash, image: ui.image, product, debt, shares, tenders: d.tenders, directors: d.directors, ring: d.ring });
+      if (inRoom() && next !== S) next.net = Object.assign({}, next.net, { edits: (next.net.edits || 0) + 1 });
+      done(next);
     }
   };
 
   function fail(text) { ui.err = text; render(); const e = document.querySelector('.err[role]'); if (e) e.scrollIntoView({ block: 'center' }); }
-  function done(next) {
+  // Записує зміну й показує екран to.
+  function done(next, to) {
     const changed = next !== S;
+    if (changed && next.log.length) next.log[0].turn = turnN();
     S = next; save();
-    swap('card');
-    if (changed) toast('Записано: ' + S.log[0].lines[0], true);
+    swap(to || 'card');
+    if (changed && S.log.length) toast('Записано: ' + (S.log[0].lines[0] === 'Без змін' ? S.log[0].title : S.log[0].lines[0]), true);
+  }
+  // Дія на клітинці: у спільній грі одна за хід.
+  function play(next, kind, to) {
+    if (next === S) return render();
+    if (inRoom()) next.act = { n: turnN(), k: kind };
+    done(next, to || (inRoom() ? 'move' : 'card'));
+  }
+  // Поки чекаємо на базу, повторні натискання не рахуються.
+  function wait(promise) {
+    busy = true;
+    return promise.catch(() => toast('Немає зв’язку. Спробуй ще раз.')).then(() => { busy = false; });
+  }
+
+  // Які дії коли дозволені. Без кімнати обмежень немає.
+  const NEED = { income: incomeLock, saveEdit: editLock, elect: () => cellLock('election') };
+  ['pass', 'skipCell', 'delta', 'buy', 'produce', 'sell', 'winDeal', 'stay', 'dealFail', 'decisiveFail', 'outer', 'build', 'landIncome', 'attract', 'imageCard', 'chanceCard', 'bonus', 'casino']
+    .forEach((a) => { NEED[a] = () => cellLock(); });
+  const VIEW_LOCK = { edit: editLock, election: NEED.elect, cash: () => (inRoom() ? 'no' : '') };
+  ['deal', 'decisive', 'tender', 'image', 'chance', 'bonus', 'casino', 'pr', 'plus', 'startcell'].forEach((v) => { VIEW_LOCK[v] = () => cellLock(); });
+  function run(a, v) {
+    if (busy) return;
+    const stop = NEED[a] ? NEED[a]() || (inRoom() && !linked ? 'Немає зв’язку. Дочекайся, поки він з’явиться.' : '') : '';
+    if (stop) { render(); return toast(stop); }
+    A[a](v);
   }
 
   // ---------- Перехід між екранами ----------
@@ -682,7 +888,7 @@
   function toast(text, undo) {
     const box = document.getElementById('toast');
     clearTimeout(toastTimer);
-    box.innerHTML = `<div><span>${esc(text)}</span>${undo ? `<button ${act('undo')}>Скасувати</button>` : ''}</div>`;
+    box.innerHTML = `<div><span>${esc(text)}</span>${undo && canUndo() ? `<button ${act('undo')}>Скасувати</button>` : ''}</div>`;
     toastTimer = setTimeout(() => { box.innerHTML = ''; }, 5000);
   }
 
@@ -691,10 +897,11 @@
     if (!S) name = 'new'; else if (!Object.prototype.hasOwnProperty.call(V, name)) name = 'card';
     // Запрошення в гру, де цей телефон уже є: просто показуємо гравців.
     if (name === 'new' && inRoom() && readCode(arg) === S.net.room) { name = 'players'; window.history.replaceState(null, '', '#players'); }
+    if (S && VIEW_LOCK[name] && VIEW_LOCK[name]()) { name = name === 'edit' ? 'history' : 'move'; window.history.replaceState(null, '', '#' + name); }
     const app = document.getElementById('app'), f = document.activeElement;
     const key = !fresh && f && f.dataset ? (f.id ? '#' + f.id : f.dataset.a ? `[data-a="${f.dataset.a}"]${f.dataset.v ? `[data-v="${f.dataset.v}"]` : ''}` : '') : '';
     const tab = (to, text, cls) => `<button ${act('swap', to)} ${cls ? `class="${cls}"` : ''} ${name === to ? 'aria-current="page"' : ''}>${text}</button>`;
-    app.innerHTML = V[name](arg) + (['card', 'move', 'history', 'players'].includes(name) ? `<nav>${tab('card', 'Картка')}${tab('move', 'Мій хід', 'go')}${inRoom() ? tab('players', 'Гравці') : ''}${tab('history', 'Історія')}</nav>` : '');
+    app.innerHTML = V[name](arg) + (['card', 'move', 'history', 'players'].includes(name) ? `<nav>${tab('card', 'Картка')}${inRoom() && !myTurn() ? tab('move', 'Дії') : tab('move', 'Мій хід', 'go')}${inRoom() ? tab('players', 'Гравці') : ''}${tab('history', 'Історія')}</nav>` : '');
     renderModal();
     if (fresh) window.scrollTo(0, 0);
     else if (key) { const el = app.querySelector(key); if (el) el.focus({ preventScroll: true }); }
@@ -702,7 +909,7 @@
 
   document.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-a]');
-    if (el && !el.disabled) { if (el.dataset.a !== 'undo') document.getElementById('toast').innerHTML = ''; A[el.dataset.a](el.dataset.v); }
+    if (el && !el.disabled) { if (el.dataset.a !== 'undo') document.getElementById('toast').innerHTML = ''; run(el.dataset.a, el.dataset.v); }
   });
   // Поля вводу лише запам'ятовують текст, екран не перемальовується і клавіатура не ховається.
   document.addEventListener('input', (ev) => {
@@ -722,6 +929,7 @@
 
   render(true);
   connect();
+  if (oldMoney) { save(); toast('З’явився рахунок гравця: ' + M(R.START_CASH) + '. Якщо в тебе інша сума, впиши її через «Історія» → «Виправити».'); }
   if (oldRoom) { save(); toast('Коди гри стали довшими. Картка збереглася, а спільну гру треба створити заново.'); }
   if ('serviceWorker' in navigator && window.isSecureContext) {
     // Нова версія застосунку вмикається сама. Гра при цьому не губиться.
