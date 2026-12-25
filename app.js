@@ -13,11 +13,27 @@
     red:    { name: 'червона',     bg: '#D4123A', fg: '#FFFFFF' }
   };
 
+  // ---------- Код гри ----------
+  // 8 знаків без схожих між собою (0 і O, 1, I та L). Той самий вигляд перевіряють правила бази.
+  const ABC = '23456789ABCDEFGHJKMNPQRSTUVWXYZ', CODE = /^[2-9A-HJKMNP-Z]{8}$/;
+  const newCode = () => [...crypto.getRandomValues(new Uint32Array(8))].map((n) => ABC[n % ABC.length]).join('');
+  const showCode = (c) => c.slice(0, 4) + '-' + c.slice(4);
+  // Приймає код із рисками й пробілами, набраний українськими літерами або ціле посилання-запрошення.
+  function readCode(text) {
+    const cyr = 'АВЕКМНРСТХУ', lat = 'ABEKMHPCTXY';
+    const c = String(text || '').split('#new/').pop().toUpperCase().replace(/[А-Я]/g, (x) => lat[cyr.indexOf(x)] || x).replace(/[\s\-–—]/g, '');
+    return CODE.test(c) ? c : '';
+  }
+
   // ---------- Збереження ----------
+  let oldRoom = false;
   function load() {
     try {
       const s = JSON.parse(localStorage.getItem(KEY));
-      if (s && s.v === 1 && s.shares && Array.isArray(s.log) && PIECES[s.color]) return s;
+      if (s && s.v === 1 && s.shares && Array.isArray(s.log) && PIECES[s.color]) {
+        if (s.net && !CODE.test(s.net.room)) { delete s.net; oldRoom = true; }
+        return s;
+      }
     } catch (e) { /* пошкоджений запис: починаємо нову гру */ }
     return null;
   }
@@ -151,21 +167,15 @@
   }
 
   async function createRoom(me) {
-    for (let i = 0; i < 8; i++) {
-      const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
-      const old = await Sync.get(code);
-      if (old && Date.now() - int(old.created) < 3 * 864e5) continue;
-      if (old) await Sync.remove(code, '');
-      const net = { room: code, id: deviceId(), done: [] };
-      if (!(await Sync.put(code, 'created', Date.now()))) throw new Error('denied');
-      if (await Sync.put(code, 'players/p' + me.num, publicCard(Object.assign(R.newGame(me), { net })))) return net;
-    }
-    throw new Error('no free code');
+    const net = { room: newCode(), id: deviceId(), done: [] };
+    if (await Sync.put(net.room, 'created', Date.now()) &&
+        await Sync.put(net.room, 'players/p' + me.num, publicCard(Object.assign(R.newGame(me), { net })))) return net;
+    return { error: 'База відхилила нову гру. Перевір, чи опубліковано нові правила у Firebase.' };
   }
 
   async function joinRoom(me, code) {
     const room = await Sync.get(code);
-    if (!room || !room.players) return { error: 'Гри з таким кодом немає. Перевір цифри.' };
+    if (!room || !room.players) return { error: 'Гри з таким кодом немає. Перевір код.' };
     const id = deviceId(), list = readPlayers(room).filter((p) => p.id !== id);
     const same = list.find((p) => p.num === me.num);
     if (same) return { error: `Номер ${me.num} уже має гравець ${esc(same.name)}.`, resume: true };
@@ -234,7 +244,8 @@
   // ---------- Екрани ----------
   const V = {};
 
-  V.new = () => {
+  V.new = (arg) => {
+    if (!ui.how && readCode(arg)) { ui.how = 'join'; ui.code = showCode(readCode(arg)); }
     ui.name = ui.name === undefined ? (S ? S.name : '') : ui.name;
     ui.num = ui.num || (S ? S.num : 0);
     ui.color = ui.color || (S ? S.color : '');
@@ -243,7 +254,7 @@
     return `<main style="gap:24px">
       ${S ? top('Нова гра') : '<h1 style="font-size:36px;line-height:42px;margin-top:12px">Картка менеджера</h1>'}
       ${Sync.on ? `<div class="stack"><h2>Як граємо</h2><div class="three">${how('create', 'Створити', 'дам код іншим')}${how('join', 'За кодом', 'гра вже є')}${how('solo', 'Сам', 'без зв’язку')}</div></div>` : ''}
-      ${ui.how === 'join' ? `<div class="stack"><label for="code">Код гри</label><input id="code" data-f="code" inputmode="numeric" maxlength="7" autocomplete="off" placeholder="6 цифр" value="${esc(ui.code || '')}"></div>` : ''}
+      ${ui.how === 'join' ? `<div class="stack"><label for="code">Код гри</label><input id="code" data-f="code" maxlength="200" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="8 літер і цифр" value="${esc(ui.code || '')}"></div>` : ''}
       <div class="stack"><h2>Твоя фішка</h2>
         <div class="pieces">${Object.keys(PIECES).map((c) => `<button class="piece" ${act('color', c)} aria-label="${PIECES[c].name} фішка" aria-pressed="${ui.color === c}">${pieceSvg(c)}</button>`).join('')}</div></div>
       <div class="stack"><label for="name">Твоє ім’я</label><input id="name" data-f="name" maxlength="30" autocomplete="off" value="${esc(ui.name)}"></div>
@@ -515,9 +526,10 @@
   V.players = () => {
     if (!inRoom()) return V.card();
     const list = others(), line = (a, b) => `<div style="display:flex;justify-content:space-between;gap:10px"><span>${a}</span><b style="text-align:right">${b}</b></div>`;
-    return `<main><div class="cell pad" style="gap:4px;text-align:center"><h2>Код гри</h2><div style="font-size:46px;line-height:54px;font-weight:700;letter-spacing:3px">${S.net.room.slice(0, 3)} ${S.net.room.slice(3)}</div>
+    return `<main><div class="cell pad" style="gap:4px;text-align:center"><h2>Код гри</h2><div style="font-size:38px;line-height:48px;font-weight:700;letter-spacing:1px;white-space:nowrap">${showCode(S.net.room)}</div>
         <p class="${linked ? 'muted' : 'err'}">${linked ? 'Зв’язок є' : 'Немає зв’язку, пробую з’єднатися…'}</p></div>
-      ${list.length ? '' : '<p>Скажи код іншим. На своїх телефонах вони обирають «За кодом».</p>'}
+      ${list.length < 5 ? (list.length ? plain : main)('Запросити', 'invite') : ''}
+      ${list.length ? '' : '<p>Надішли посилання або скажи код. З кодом на іншому телефоні обирають «За кодом».</p>'}
       ${list.map((p) => `<div class="cell"><div class="band" style="background:${PIECES[p.color].bg};color:${PIECES[p.color].fg};text-transform:none;font-size:18px"><span>${p.num}. ${esc(p.name)}</span><small>${p.ring === 'outer' ? 'зовнішнє коло' : 'внутрішнє коло'}</small></div>
         <div style="padding:10px;display:flex;flex-direction:column;gap:4px">${line('Імідж', R.signed(p.image))}${line('Продукт', M(p.product))}${p.debt ? line('Борг', M(p.debt)) : ''}
         ${Object.keys(E).filter((id) => p.shares[id]).map((id) => line(E[id].name, p.shares[id] + ' ' + shareWord(p.shares[id]))).join('')}
@@ -579,8 +591,8 @@
       if (!ui.num) return fail('Обери номер із картки «Клієнт».');
       const me = { name, num: ui.num, color: ui.color };
       if (ui.how === 'solo') return begin(R.newGame(me));
-      const code = String(ui.code || '').replace(/\D/g, '');
-      if (ui.how === 'join' && code.length !== 6) return fail('Код гри має 6 цифр.');
+      const code = readCode(ui.code);
+      if (ui.how === 'join' && !code) return fail('Код гри має 8 літер і цифр, наприклад K7MP-3XQT.');
       const form = ui;
       ui.busy = true; ui.err = ''; ui.resume = false; render();
       (ui.how === 'join' ? joinRoom(me, code) : createRoom(me)).then((net) => {
@@ -591,8 +603,14 @@
     },
     resume: () => {
       const form = ui;
-      resumeRoom(ui.num, String(ui.code || '').replace(/\D/g, '')).then((s) => { if (ui === form && s) begin(s); })
+      resumeRoom(ui.num, readCode(ui.code)).then((s) => { if (ui === form && s) begin(s); })
         .catch(() => { if (ui === form) fail('Не вдалося з’єднатися. Перевір інтернет і спробуй ще раз.'); });
+    },
+    invite: () => {
+      const url = location.origin + location.pathname + '#new/' + S.net.room, text = 'Заходь у гру «Монополія». Код: ' + showCode(S.net.room);
+      if (navigator.share) return navigator.share({ title: 'Картка менеджера', text, url }).catch(() => {});
+      Promise.resolve().then(() => navigator.clipboard.writeText(text + '\n' + url))
+        .then(() => toast('Запрошення скопійовано'), () => toast('Не вдалося скопіювати. Скажи код уголос.'));
     },
     answer: (v) => {
       const [id, reply] = v.split(':'), o = openOffers().find((x) => x.id === id);
@@ -671,6 +689,8 @@
   function render(fresh) {
     let [name, arg] = location.hash.slice(1).split('/');
     if (!S) name = 'new'; else if (!Object.prototype.hasOwnProperty.call(V, name)) name = 'card';
+    // Запрошення в гру, де цей телефон уже є: просто показуємо гравців.
+    if (name === 'new' && inRoom() && readCode(arg) === S.net.room) { name = 'players'; window.history.replaceState(null, '', '#players'); }
     const app = document.getElementById('app'), f = document.activeElement;
     const key = !fresh && f && f.dataset ? (f.id ? '#' + f.id : f.dataset.a ? `[data-a="${f.dataset.a}"]${f.dataset.v ? `[data-v="${f.dataset.v}"]` : ''}` : '') : '';
     const tab = (to, text, cls) => `<button ${act('swap', to)} ${cls ? `class="${cls}"` : ''} ${name === to ? 'aria-current="page"' : ''}>${text}</button>`;
@@ -702,6 +722,7 @@
 
   render(true);
   connect();
+  if (oldRoom) { save(); toast('Коди гри стали довшими. Картка збереглася, а спільну гру треба створити заново.'); }
   if ('serviceWorker' in navigator && window.isSecureContext) {
     // Нова версія застосунку вмикається сама. Гра при цьому не губиться.
     const updating = !!navigator.serviceWorker.controller;
