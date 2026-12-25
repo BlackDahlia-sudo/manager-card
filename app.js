@@ -1113,7 +1113,7 @@
     const tab = (to, text, cls) => `<button ${act('swap', to)} ${cls ? `class="${cls}"` : ''} ${name === to ? 'aria-current="page"' : ''}>${text}</button>`;
     app.innerHTML = V[name](arg) + (['card', 'move', 'history', 'players'].includes(name) ? `<nav>${tab('card', 'Картка')}${inRoom() && !myTurn() ? tab('move', 'Дії') : tab('move', 'Мій хід', 'go')}${inRoom() ? tab('players', 'Гравці') : ''}${tab('history', 'Історія')}</nav>` : '');
     renderModal();
-    if (fresh) window.scrollTo(0, 0);
+    if (fresh) app.scrollTop = 0;
     else if (key) { const el = app.querySelector(key); if (el) el.focus({ preventScroll: true }); }
   }
 
