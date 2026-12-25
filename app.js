@@ -45,8 +45,9 @@
 
   function save() {
     let ok = true;
+    stamp();
     try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { ok = false; }
-    push();
+    push(); pushLog();
     return ok;
   }
 
@@ -76,7 +77,7 @@
     return {
       num, id: String(raw.id || ''), name: String(raw.name || 'Гравець ' + num).slice(0, 30),
       color: has(PIECES, raw.color) ? raw.color : 'white', ring: raw.ring === 'outer' ? 'outer' : 'inner',
-      cash: int(raw.cash), edits: int(raw.edits), image: int(raw.image), product: Math.max(0, int(raw.product)), debt: Math.max(0, int(raw.debt)), shares,
+      cash: int(raw.cash), image: int(raw.image), product: Math.max(0, int(raw.product)), debt: Math.max(0, int(raw.debt)), shares,
       tenders: known(raw.tenders, T), directors: known(raw.directors, E), won: raw.won === true,
       done: Object.values(raw.done || {}).map(String)
     };
@@ -100,7 +101,7 @@
 
   const publicCard = (s) => ({
     id: s.net.id, name: s.name, num: s.num, color: s.color, ring: s.ring, cash: s.cash, image: s.image, product: s.product, debt: s.debt,
-    edits: s.net.edits || 0, shares: s.shares, tenders: s.tenders, directors: s.directors, won: s.won, done: s.net.done
+    shares: s.shares, tenders: s.tenders, directors: s.directors, won: s.won, done: s.net.done
   });
 
   // ---------- Черга ходів ----------
@@ -133,7 +134,6 @@
   }
   // Країни є лише на зовнішньому колі.
   const incomeLock = () => turnLock() || (S.ring === 'inner' ? 'Ти на внутрішньому колі, країн тут немає.' : '');
-  const editLock = () => (inRoom() && turn() && !myTurn() ? 'Виправляти картку можна лише у свій хід.' : '');
   const canUndo = () => S.log.length > 0 && !S.log[0].lock && (!inRoom() || (S.log[0].turn || 0) === turnN());
 
   function passTurn(t) {
@@ -142,6 +142,146 @@
       if (ok && turnN() < next.n) ROOM = Object.assign({}, ROOM, { turn: next });
       return ok;
     });
+  }
+
+  // ---------- Голосування ----------
+  // Пропуск чужого ходу й ручні виправлення діють лише за згодою інших. Запис у votes:
+  // { kind: 'skip'|'edit', by: хто пропонує, p: кого стосується, n: номер ходу, l: опис, ans: { p2: true }, end }.
+  const MINUTE = 60000, SERVER_TIME = { '.sv': 'timestamp' };
+  const seen = {}, tried = {};   // коли цей телефон уперше побачив голосування і коли пробував його завершити
+  let voteTimer = 0;
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const texts = (list) => Object.values(list || {}).map((x) => String(x).slice(0, 120));
+
+  function votes() {
+    const all = (inRoom() && ROOM && ROOM.votes) || {};
+    return Object.keys(all).sort().filter((id) => /^[a-z0-9]+$/.test(id) && all[id] && ['skip', 'edit'].includes(all[id].kind)).map((id) => {
+      const v = all[id], ans = {};
+      [1, 2, 3, 4, 5, 6].forEach((n) => { if (v.ans && typeof v.ans['p' + n] === 'boolean') ans[n] = v.ans['p' + n]; });
+      return { id, kind: v.kind, by: int(v.by), p: int(v.p), n: int(v.n), at: int(v.at), lines: texts(v.l), ans, end: v.end || '' };
+    });
+  }
+  // Голосують усі, крім автора й того, чий хід пропускають.
+  const voters = (v) => readPlayers(ROOM).map((p) => p.num).filter((n) => n !== v.by && !(v.kind === 'skip' && n === v.p));
+
+  // 'yes' – погоджено, 'no' – відхилено, 'old' – хід уже перейшов, '' – ще чекаємо.
+  // Досить одного «ні». Хто мовчить дві хвилини, того не чекаємо, якщо «за» вже більшість.
+  function verdict(v) {
+    if (v.end) return v.end;
+    if (v.kind === 'skip' && turnN() !== v.n) return 'old';
+    if (Object.values(v.ans).includes(false)) return 'no';
+    const list = voters(v), yes = list.filter((n) => v.ans[n]).length, waited = Date.now() - (seen[v.id] || Date.now()), author = v.kind === 'skip' ? 1 : 0;
+    if (!list.length) return v.kind === 'edit' || waited >= MINUTE ? 'yes' : '';
+    if (yes === list.length) return 'yes';
+    return waited >= 2 * MINUTE && (yes + author) * 2 > list.length + author ? 'yes' : '';
+  }
+  const openVotes = () => votes().filter((v) => !verdict(v));
+
+  function putVote(id, path, value) {
+    return Sync.put(S.net.room, `votes/${id}${path ? '/' + path : ''}`, value).then((ok) => {
+      if (!ok) Sync.reopen();
+      return ok;
+    });
+  }
+
+  // Перевіряє, чи якесь голосування завершилося, і виконує рішення.
+  function tally() {
+    clearTimeout(voteTimer);
+    if (!inRoom() || !ROOM || !linked) return;
+    votes().forEach((v) => {
+      if (v.end) return;
+      seen[v.id] = seen[v.id] || Date.now();
+      const res = verdict(v), mine = v.by === S.num, fix = S.net.fix;
+      if (v.kind === 'edit' && mine && !res && !(fix && fix.id === v.id)) { finish(v, 'cancel'); return; }
+      if (!res || res === 'old' || Date.now() - (tried[v.id] || 0) < 5000) return;
+      if (v.kind === 'skip') {
+        tried[v.id] = Date.now();
+        if (res === 'no') finish(v, 'no');
+        else passTurn(turn()).then((ok) => { if (ok) finish(v, 'yes'); soft(); }).catch(() => {});
+      } else if (mine) {
+        tried[v.id] = Date.now();
+        applyFix(v, res);
+      }
+    });
+    if (votes().some((v) => !v.end && verdict(v) !== 'old')) voteTimer = setTimeout(() => { tally(); renderModal(); }, 5000);
+  }
+  // Закрити голосування можуть кілька телефонів одночасно. База приймає перший запис, решта не потрібні.
+  const finish = (v, end) => Sync.put(S.net.room, `votes/${v.id}/end`, end).catch(() => {});
+
+  // Виправлення погоджено або відхилено. Якщо картка тим часом змінилася, старі числа вже не підходять.
+  const fixBase = (s) => { const c = publicCard(s); delete c.done; return JSON.stringify(c); };
+  function applyFix(v, res) {
+    const fix = S.net.fix && S.net.fix.id === v.id ? S.net.fix : null, net = Object.assign({}, S.net);
+    delete net.fix;
+    let end = res, note = res === 'no' ? 'Виправлення відхилено.' : '';
+    if (fix && res === 'yes') {
+      if (fixBase(S) === fix.base) { S = R.edit(S, fix.patch, true); note = 'Виправлення погоджено й записано.'; }
+      else { end = 'cancel'; note = 'Картка змінилася, тому виправлення не записано. Запропонуй його ще раз.'; }
+    }
+    S = Object.assign({}, S, { net });
+    save(); finish(v, end);
+    if (note) toast(note);
+  }
+
+  // ---------- Спільна історія ----------
+  // Кожен телефон додає в log свої записи. Стерти їх не можна, скасування лише ставить позначку x.
+  let logging = false, logTimer = 0, sent = new Set();
+  function stamp() {
+    if (!inRoom()) return;
+    for (const e of S.log) {
+      if (e.id) break;
+      e.id = newId();
+      if (e.turn === undefined) e.turn = turnN();
+    }
+  }
+  function pushLog() {
+    clearTimeout(logTimer);
+    if (!inRoom() || !ROOM || logging) return;
+    const log = ROOM.log || {}, path = 'log/';
+    const e = S.log.slice().reverse().find((x) => x.id && !log[x.id] && !sent.has(x.id));
+    const gone = !e && (S.net.undone || []).find((id) => log[id] && !log[id].x && !sent.has('x' + id));
+    if (!e && !gone) return;
+    logging = true;
+    (e ? Sync.put(S.net.room, path + e.id, { p: S.num, w: S.name, c: S.color, n: e.turn || 0, t: e.title, l: e.lines, at: SERVER_TIME })
+      : Sync.put(S.net.room, path + gone + '/x', true))
+      .then(() => { sent.add(e ? e.id : 'x' + gone); logging = false; pushLog(); },
+        () => { logging = false; logTimer = setTimeout(pushLog, 4000); });
+  }
+
+  const KINDS = {
+    deal: 'Угоди', ent: 'Акції та продукт', tender: 'Тендери', trade: 'Торгівля й клієнти', image: 'Імідж',
+    council: 'Рада директорів', money: 'Гроші та борг', edit: 'Виправлення й голосування'
+  };
+  // Вид події видно з її назви. Порядок важливий: назви карток «Випадок» містять слова з інших видів.
+  function kindOf(title) {
+    if (/^(Випадок|Казино|Премія)/.test(title)) return 'money';
+    if (/^Виправлено/.test(title)) return 'edit';
+    if (/клієнт|гравцеві |в гравця /i.test(title)) return 'trade';
+    if (/^Картка «Імідж»|^\+1|^Чорний PR|^Старт/.test(title)) return 'image';
+    if (Object.values(T).some((c) => title.startsWith(c.name))) return 'tender';
+    if (Object.values(E).some((e) => title.startsWith(e.name))) return 'ent';
+    if (/угод/i.test(title)) return 'deal';
+    return /директор|Вибори/.test(title) ? 'council' : 'money';
+  }
+  // Усі події гри, нові зверху.
+  function feed() {
+    const log = (ROOM && ROOM.log) || {}, out = [];
+    Object.keys(log).forEach((id) => {
+      const e = log[id];
+      if (!e || !e.t) return;
+      const title = String(e.t).slice(0, 120);
+      out.push({ id, p: int(e.p), who: String(e.w || '').slice(0, 30), color: has(PIECES, e.c) ? e.c : 'white', n: int(e.n), at: int(e.at), title, lines: texts(e.l), kind: kindOf(title), off: e.x === true });
+    });
+    votes().forEach((v) => {
+      if (!(v.end === 'no' || (v.end === 'yes' && v.kind === 'skip'))) return;
+      // Хто вже вийшов із гри, того ім'я беремо з його ж записів.
+      const find = (n) => { const p = readPlayers(ROOM).find((x) => x.num === n), e = out.find((x) => x.p === n); return p || { name: e ? e.who : 'Гравець ' + n, color: e ? e.color : 'white' }; };
+      const about = find(v.p);
+      out.push({ id: v.id, p: v.p, who: about.name, color: about.color, n: v.n, at: v.at, kind: 'edit', off: false,
+        title: v.kind === 'edit' ? 'Виправлення відхилено' : v.end === 'yes' ? 'Хід передано голосуванням' : 'Хід не передано: не всі погодилися',
+        lines: v.kind === 'edit' ? v.lines : ['Запропонував гравець: ' + find(v.by).name] });
+    });
+    return out.sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : -1));
   }
 
   function push() {
@@ -155,15 +295,15 @@
   }
 
   function connect() {
-    ROOM = null; linked = false; lastPush = '';
+    ROOM = null; linked = false; lastPush = ''; sent = new Set();
     if (!inRoom()) { Sync.close(); return; }
-    Sync.open(S.net.room, onRoom, (on) => { if (on !== linked) { linked = on; soft(); } });
+    Sync.open(S.net.room, onRoom, (on) => { if (on !== linked) { linked = on; tally(); soft(); } });
     push();
   }
 
   function onRoom(room) {
     if (!inRoom()) return;
-    const before = turn(), known = ROOM ? others() : [];
+    const before = turn(), wasOpen = openVotes().map((v) => v.id);
     ROOM = room;
     const mine = room && room.players && room.players['p' + S.num];
     if (mine && mine.id !== S.net.id) {
@@ -173,11 +313,14 @@
       return;
     }
     if (!mine) { lastPush = ''; push(); }
-    settle();
+    settle(); tally(); pushLog();
     const now = turn();
     if (now && mine && !room.players['p' + now.p]) passTurn(now).catch(() => {});
     if (now && now.p === S.num && before && before.n !== now.n) { toast('Твій хід!'); if (navigator.vibrate) navigator.vibrate(200); }
-    others().forEach((p) => { const old = known.find((x) => x.num === p.num); if (old && p.edits > old.edits) toast(p.name + ' виправляє свою картку вручну'); });
+    votes().filter((v) => wasOpen.includes(v.id) && (v.kind === 'skip' || v.by !== S.num)).forEach((v) => {
+      if (v.end === 'no') toast(v.kind === 'edit' ? playerName(v.by) + ': виправлення відхилено' : v.ans[v.p] === false ? 'Хід не передано: ' + playerName(v.p) + ' ще грає' : 'Хід не передано: не всі погодилися');
+      if (v.end === 'yes') toast(v.kind === 'edit' ? playerName(v.by) + ': виправлення записано' : v.p === S.num ? 'Твій хід передано голосуванням' : 'Хід передано голосуванням');
+    });
     soft();
   }
 
@@ -205,11 +348,11 @@
   // Оновлює екран, не заважаючи людині друкувати.
   function soft() {
     const f = document.activeElement;
-    if (f && f.tagName === 'INPUT') renderModal(); else render();
+    if (f && ['INPUT', 'SELECT'].includes(f.tagName)) renderModal(); else render();
   }
 
   function sendOffer(o, fixedId) {
-    const id = fixedId || Date.now().toString(36) + Math.random().toString(36).slice(2, 5), code = S.net.room;
+    const id = fixedId || newId(), code = S.net.room;
     return Sync.put(code, 'offers/' + id, o).then((ok) => {
       if (!ok) throw new Error('denied');
       ROOM = Object.assign({}, ROOM, { offers: Object.assign({}, ROOM && ROOM.offers, { [id]: Object.assign({}, o, ROOM && ROOM.offers && ROOM.offers[id]) }) });
@@ -242,7 +385,7 @@
     if (!raw) return null;
     const p = readPlayer(raw, num), s = R.newGame(p);
     ['ring', 'cash', 'image', 'product', 'debt', 'shares', 'tenders', 'directors', 'won'].forEach((k) => { s[k] = p[k]; });
-    s.net = { room: code, id: deviceId(), done: p.done, edits: p.edits };
+    s.net = { room: code, id: deviceId(), done: p.done };
     // prev доводить базі, що ми знаємо попередній запис, тож номер можна забрати одним кроком.
     if (!(await Sync.put(code, 'players/p' + num, Object.assign(publicCard(s), { prev: p.id })))) throw new Error('denied');
     return s;
@@ -268,6 +411,7 @@
   const I_BACK = svg('<path d="M15 4l-8 8 8 8"/>');
   const I_NEXT = svg('<path d="M9 5l7 7-7 7"/>', 20);
   const I_UNDO = svg('<path d="M8 5L4 9l4 4"/><path d="M4 9h10a5.5 5.5 0 0 1 0 11H9"/>');
+  const I_SHARE = svg('<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 10.5l6.8-4M8.6 13.5l6.8 4"/>');
   const act = (a, v) => `data-a="${a}"${v === undefined ? '' : ` data-v="${v}"`}`;
   const plural = (n, one, few, many) => {
     const d = n % 10, h = n % 100;
@@ -634,57 +778,93 @@
     ui.image = ui.image === undefined ? d.image : ui.image;
     const field = (key, name, value) => `<div class="inrow"><label for="f_${key}">${name}</label><input id="f_${key}" data-d="${key}" inputmode="numeric" autocomplete="off" value="${esc(value)}"></div>`;
     const toggles = (kind, dict) => `<div class="two">${Object.keys(dict).map((id) => `<button class="choice" style="min-height:48px" ${act('toggle', kind + ':' + id)} aria-pressed="${d[kind].includes(id)}"><span style="font-size:16px">${dict[id].name}</span></button>`).join('')}</div>`;
-    return `<main>${top('Виправити вручну')}${inRoom() ? '<p>Лише для виправлення помилок. Інші гравці отримають сповіщення.</p>' : ''}
+    return `<main>${top('Виправити вручну')}${inRoom() ? '<p>Лише для помилок. Інші гравці побачать, що саме змінюється, і мають погодитися.</p>' : ''}
       <section class="cell pad"><h2>Імідж</h2>${stepper('image', ui.image, -99, 99, [1])}</section>
       <section class="cell pad">${field('cash', 'Гроші, €', d.cash)}${field('product', 'Продукт, €', d.product)}${field('debt', 'Борг, €', d.debt)}</section>
       <section class="cell pad"><h2>Акції</h2>${Object.keys(E).map((id) => field('s_' + id, E[id].name, d.shares[id])).join('')}</section>
       <section class="stack"><h2>Тендери</h2>${toggles('tenders', T)}</section>
       <section class="stack"><h2>Директори</h2>${toggles('directors', E)}</section>
       <section class="stack"><h2>Коло</h2><div class="seg"><button ${act('ring', 'inner')} aria-pressed="${d.ring === 'inner'}">Внутрішнє</button><button ${act('ring', 'outer')} aria-pressed="${d.ring === 'outer'}">Зовнішнє</button></div></section>
-      ${err()}${main('Зберегти', 'saveEdit')}</main>`;
+      ${err()}${main(others().length ? 'Запропонувати виправлення' : 'Зберегти', 'saveEdit')}</main>`;
   };
 
-  V.history = () => `<main><h1>Історія</h1>
-    <button class="btn small" ${act('undo')} ${canUndo() ? '' : 'disabled'}>${I_UNDO}Скасувати останню дію</button>${inRoom() ? '<p class="muted">Скасувати можна, доки хід не передано далі. Торгівлю й оплату між гравцями скасувати не можна.</p>' : ''}
-    <div class="two"><button class="btn small" ${act('go', 'edit')}>Виправити</button><button class="btn small" ${act('go', 'new')}>Нова гра</button></div>
-    ${S.log.length ? `<div class="cell">${S.log.map((e) => `<div class="entry"><i style="background:${e.color}"></i><div><b>${esc(e.title)}</b>${e.lines.map((l) => `<span>${esc(l)}</span>`).join('')}</div></div>`).join('')}</div>` : '<p class="muted">Тут з’являтимуться всі зміни у твоїй картці.</p>'}
-</main>`;
+  const FEED_PAGE = 60;
+  let filter = { p: 0, kind: '' };
+  const entry = (color, title, lines, small, off) => `<div class="entry ${off ? 'off' : ''}"><i style="background:${color}"></i><div>${small ? `<small>${small}</small>` : ''}<b>${esc(title)}</b>${lines.filter((l) => l !== 'Без змін').map((l) => `<span>${esc(l)}</span>`).join('')}</div></div>`;
+  V.history = () => {
+    const room = inRoom(), tools = `<div class="two"><button class="btn small" ${act('go', 'edit')}>Виправити</button><button class="btn small" ${act('go', 'new')}>Нова гра</button></div>
+      <button class="btn small" ${act('undo')} ${canUndo() ? '' : 'disabled'}>${I_UNDO}Скасувати останню дію</button>`;
+    if (!room || !ROOM) {
+      return `<main><h1>Історія</h1>${tools}
+        ${S.log.length ? `<div class="cell">${S.log.map((e) => entry(e.color, e.title, e.lines)).join('')}</div>` : '<p class="muted">Тут з’являтимуться всі зміни у твоїй картці.</p>'}</main>`;
+    }
+    const all = feed(), people = {};
+    all.forEach((e) => { people[e.p] = e.who; });
+    readPlayers(ROOM).forEach((p) => { people[p.num] = p.name; });
+    if (!people[filter.p]) filter.p = 0;
+    const list = all.filter((e) => (!filter.p || e.p === filter.p) && (!filter.kind || e.kind === filter.kind)), shown = list.slice(0, FEED_PAGE * (ui.pages || 1));
+    const pick = (id, label, first, options, cur) => `<select data-flt="${id}" id="flt_${id}" aria-label="${label}"><option value="">${first}</option>${options.map(([v, name]) => `<option value="${v}" ${String(cur) === String(v) ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>`;
+    const time = (at) => new Date(at).toLocaleTimeString('uk', { hour: '2-digit', minute: '2-digit' });
+    let last = -1;
+    const rows = shown.map((e) => {
+      const head = e.n !== last ? `<div class="turnhead">${e.n ? 'Хід ' + e.n : 'До початку гри'}</div>` : '';
+      last = e.n;
+      return head + entry(PIECES[e.color].bg, e.title, e.lines, `${esc(e.who)} · ${time(e.at)}${e.off ? ' · скасовано' : ''}`, e.off);
+    }).join('');
+    return `<main><h1>Історія гри</h1>
+      <div class="two">${pick('p', 'Гравець', 'Усі гравці', Object.entries(people), filter.p)}${pick('kind', 'Подія', 'Усі події', Object.entries(KINDS), filter.kind)}</div>
+      ${rows ? `<div class="cell">${rows}</div>` : `<p class="muted">${all.length ? 'Таких подій ще не було.' : 'Тут з’являтимуться дії всіх гравців.'}</p>`}
+      ${list.length > shown.length ? plain('Показати ще', 'more') : ''}
+      <section class="stack push"><h2>Моя картка</h2>${tools}<p class="muted">Скасувати можна, доки хід не передано далі. В історії лишиться позначка «скасовано».</p></section></main>`;
+  };
 
   V.players = () => {
     if (!inRoom()) return V.card();
     const list = others(), line = (a, b) => `<div style="display:flex;justify-content:space-between;gap:10px"><span>${a}</span><b style="text-align:right">${b}</b></div>`;
-    return `<main><div class="cell pad" style="gap:4px;text-align:center"><h2>Код гри</h2><div style="font-size:38px;line-height:48px;font-weight:700;letter-spacing:1px;white-space:nowrap">${showCode(S.net.room)}</div>
-        <p class="${linked ? 'muted' : 'err'}">${linked ? 'Зв’язок є' : 'Немає зв’язку, пробую з’єднатися…'}</p></div>
-      ${list.length < 5 ? (list.length ? plain : main)('Запросити', 'invite') : ''}
-      ${turnControl()}
-      ${list.length ? '' : '<p>Надішли посилання або скажи код. З кодом на іншому телефоні обирають «За кодом».</p>'}
-      ${list.map((p) => `<div class="cell"><div class="band" style="background:${PIECES[p.color].bg};color:${PIECES[p.color].fg};text-transform:none;font-size:18px"><span>${p.num}. ${esc(p.name)}</span><small>${p.ring === 'outer' ? 'зовнішнє коло' : 'внутрішнє коло'}</small></div>
+    const t = turn(), over = S.won || list.some((p) => p.won), code = showCode(S.net.room), link = linked ? 'Зв’язок є' : 'Немає зв’язку';
+    const lamp = `<i class="lamp ${linked ? 'on' : ''}"></i>`;
+    // До початку гри код має бути великий, а потім вкладка потрібна лише для статистики.
+    const head = t && list.length
+      ? `<div class="status">${lamp}<span>${link}</span><b>${code}</b><button class="sq" ${act('invite')} aria-label="Запросити гравця">${I_SHARE}</button></div>`
+      : `<div class="cell pad" style="gap:4px;text-align:center"><h2>Код гри</h2><div style="font-size:38px;line-height:48px;font-weight:700;letter-spacing:1px;white-space:nowrap">${code}</div><p>${lamp} ${link}</p></div>
+        ${list.length < 5 ? (list.length ? plain : main)('Запросити', 'invite') : ''}${startControl()}
+        ${list.length ? '' : '<p>Надішли посилання або скажи код. З кодом на іншому телефоні обирають «За кодом».</p>'}`;
+    const goes = (p) => t && !over && t.p === p.num;
+    return `<main>${head}
+      ${list.map((p) => `<div class="cell"><div class="band" style="background:${PIECES[p.color].bg};color:${PIECES[p.color].fg};text-transform:none;font-size:18px"><span>${p.num}. ${esc(p.name)}</span><small>${goes(p) ? 'ходить, ' : ''}${p.ring === 'outer' ? 'зовнішнє коло' : 'внутрішнє коло'}</small></div>
         <div style="padding:10px;display:flex;flex-direction:column;gap:4px">${line('Гроші', M(p.cash))}${line('Імідж', R.signed(p.image))}${line('Продукт', M(p.product))}${p.debt ? line('Борг', M(p.debt)) : ''}
         ${Object.keys(E).filter((id) => p.shares[id]).map((id) => line(E[id].name, p.shares[id] + ' ' + shareWord(p.shares[id]))).join('')}
-        ${p.tenders.length ? line('Тендери', p.tenders.map((id) => T[id].name).join(', ')) : ''}${p.directors.length ? line('Директори', p.directors.map((id) => E[id].name).join(', ')) : ''}</div></div>`).join('')}
+        ${p.tenders.length ? line('Тендери', p.tenders.map((id) => T[id].name).join(', ')) : ''}${p.directors.length ? line('Директори', p.directors.map((id) => E[id].name).join(', ')) : ''}${goes(p) ? `<button class="link" ${act('skip')}>Не відповідає? Передати хід</button>` : ''}</div></div>`).join('')}
       <div class="push">${plain('Торгувати', 'go', 'trade')}</div></main>`;
   };
 
-  // Початок гри, а далі – запобіжник на випадок, коли той, хто ходить, відійшов.
-  function turnControl() {
-    const t = turn(), list = readPlayers(ROOM), over = S.won || list.some((p) => p.won);
-    if (over || list.length < 2) return '';
-    if (!t) {
-      ui.first = list.some((p) => p.num === ui.first) ? ui.first : list[0].num;
-      return `<section class="cell pad"><h2>Хто ходить перший?</h2><p>За правилами це той, у кого на кубику випало найбільше. Далі ходять за номерами.</p>
-        <div class="two">${list.map((p) => `<button class="choice" ${act('first', p.num)} aria-pressed="${ui.first === p.num}"><b style="font-size:16px">${p.num}. ${esc(p.name)}</b></button>`).join('')}</div>${main('Почати гру', 'startGame')}</section>`;
-    }
-    if (t.p === S.num) return turnBar();
-    const who = esc(playerName(t.p));
-    return turnBar() + (ui.skip === t.n ? `<div class="cell pad"><p>Передати хід далі без гравця ${who}? Роби це, лише якщо телефон гравця недоступний.</p>${main('Так, передати хід', 'skipYes')}${plain('Ні', 'set', 'skip:')}</div>`
-      : `<button class="btn small" ${act('skip')}>${who} не відповідає</button>`);
+  function startControl() {
+    const list = readPlayers(ROOM);
+    if (turn() || list.length < 2) return '';
+    ui.first = list.some((p) => p.num === ui.first) ? ui.first : list[0].num;
+    return `<section class="cell pad"><h2>Хто ходить перший?</h2><p>За правилами це той, у кого на кубику випало найбільше. Далі ходять за номерами.</p>
+      <div class="two">${list.map((p) => `<button class="choice" ${act('first', p.num)} aria-pressed="${ui.first === p.num}"><b style="font-size:16px">${p.num}. ${esc(p.name)}</b></button>`).join('')}</div>${main('Почати гру', 'startGame')}</section>`;
   }
 
   // Вікно з пропозицією, на яку треба відповісти, поверх будь-якого екрана.
   function modalHtml() {
-    const list = openOffers(), inbox = list.find((o) => o.to === S.num), o = inbox || list.find((x) => x.from === S.num);
-    if (!o && !notice) return '';
+    const list = openOffers(), inbox = list.find((o) => o.to === S.num), o = inbox || list.find((x) => x.from === S.num), open = openVotes();
+    const ask = !inbox && open.find((v) => v.by !== S.num && v.ans[S.num] === undefined && others().some((p) => p.num === v.by)), wait = !o && open.find((v) => v.by === S.num);
+    if (!o && !notice && !ask && !wait) return '';
     const box = (title, body) => `<div class="cell pad" role="dialog" aria-modal="true" aria-label="${title}"><h2 style="font-size:22px;line-height:28px">${title}</h2>${body}</div>`;
+    const diff = (v) => `<div class="cell diff">${v.lines.map((l) => `<div>${esc(l)}</div>`).join('')}</div>`;
+    if (ask) {
+      const by = esc(playerName(ask.by));
+      if (ask.kind === 'edit') return box(`${by} просить виправити свою картку`, diff(ask) + '<p>Зміни запишуться, лише якщо ніхто не проти.</p>' + main('Погоджуюся', 'vote', ask.id + ':yes') + plain('Ні, так не було', 'vote', ask.id + ':no'));
+      if (ask.p === S.num) return box('Ти ще граєш?', '<p>Зараз твій хід, але інші гравці думають, що тебе немає, і хочуть передати його далі.</p>' + main('Я тут', 'vote', ask.id + ':no'));
+      const who = esc(playerName(ask.p));
+      return box(`Передати хід далі?`, `<p>${by} пропонує пропустити хід, бо ${who} не відповідає.</p>` + main('Так, передати', 'vote', ask.id + ':yes') + plain(`Ні, ${who} ще грає`, 'vote', ask.id + ':no'));
+    }
+    if (wait) {
+      const need = voters(wait), rows = need.map((n) => `<div>${dot(PIECES[others().find((p) => p.num === n).color].bg)}${esc(playerName(n))}: <b>${wait.ans[n] ? 'за' : 'чекаємо'}</b></div>`).join('');
+      return box('Чекаємо на згоду', (wait.kind === 'edit' ? diff(wait) : `<p>Передати хід далі без гравця ${esc(playerName(wait.p))}.</p>`) + (rows ? `<div>${rows}</div>` : '')
+        + `<p class="muted">${need.length ? 'Якщо хтось мовчить дві хвилини, вистачить згоди більшості.' : 'Якщо за хвилину гравець не відгукнеться, хід перейде далі.'}</p>` + plain('Скасувати', 'cancelVote', wait.id));
+    }
     if (!o) {
       return box('Ти клієнт', `<p>Продукт продає ${esc(notice.who)}. З твого рахунку списано:</p><div class="sum" style="font-size:40px;line-height:46px">${M(notice.sum)}</div>
         <p>${S.cash < 0 ? `Не вистачає ${M(-S.cash)}. Продай щось гравцям або візьми борг.` : `На рахунку лишилося ${M(S.cash)}.`}</p>${main(S.cash < 0 ? 'Покрити нестачу' : 'Зрозуміло', 'noticed')}`);
@@ -713,7 +893,7 @@
     swap: (v) => swap(v),
     home: () => swap('card'),
     back: () => { if (window.history.length > 1) window.history.back(); else swap('card'); },
-    undo: () => { if (!canUndo()) return; const t = S.log[0].title; S = R.undo(S); save(); ui = {}; render(); toast('Скасовано: ' + t); },
+    undo: () => { if (!canUndo()) return; const { title: t, id } = S.log[0]; S = R.undo(S); if (inRoom() && id) S.net = Object.assign({}, S.net, { undone: (S.net.undone || []).concat(id).slice(-50) }); save(); ui = {}; render(); toast('Скасовано: ' + t); },
     color: (v) => { ui.color = v; render(); },
     how: (v) => { ui.how = v; ui.err = ''; ui.resume = false; render(); },
     payer: (v) => { ui.payer = Number(v); ui.err = ''; render(); },
@@ -732,14 +912,32 @@
       const t = turn();
       if (!t || !myTurn()) return render();
       if (S.cash < 0) { toast('Спершу покрий нестачу грошей.'); return swap('debt'); }
+      if (!acted()) play(R.pass(S, 'Хід без дії'), 'pass');
       // Спершу свіжа картка, тоді хід: наступний гравець має бачити все, що щойно змінилося.
       wait(Sync.put(S.net.room, 'players/p' + S.num, publicCard(S)).then((ok) => ok && passTurn(t)).then((ok) => {
         if (!ok) return Sync.reopen();
         swap('card'); toast('Хід передано. ' + (myTurn() ? 'Знову ходиш ти.' : 'Ходить ' + playerName(turn().p) + '.'));
       }));
     },
-    skip: () => { ui.skip = turnN(); render(); },
-    skipYes: () => wait(passTurn(turn()).then((ok) => { if (!ok) Sync.reopen(); ui = {}; render(); })),
+    more: () => { ui.pages = (ui.pages || 1) + 1; render(); },
+    skip: () => {
+      const t = turn(), same = t ? votes().filter((v) => v.kind === 'skip' && v.n === t.n) : [];
+      if (!t || t.p === S.num) return render();
+      if (same.some((v) => !verdict(v))) return renderModal();
+      if (same.some((v) => v.end === 'no' && Date.now() - (seen[v.id] || 0) < 2 * MINUTE)) return toast('Щойно вже голосували. Спробуй за дві хвилини.');
+      // Номер спроби в назві, тому двоє гравців не почнуть те саме голосування двічі.
+      propose('skip' + t.n + 'x' + same.length, { kind: 'skip', by: S.num, p: t.p, n: t.n });
+    },
+    vote: (v) => {
+      const [id, reply] = v.split(':');
+      wait(putVote(id, 'ans/p' + S.num, reply === 'yes').then((ok) => { if (ok) { setVote(id, (x) => ({ ans: Object.assign({}, x.ans, { ['p' + S.num]: reply === 'yes' }) })); tally(); soft(); } }));
+    },
+    cancelVote: (id) => wait(putVote(id, 'end', 'cancel').then((ok) => {
+      if (!ok) return;
+      setVote(id, () => ({ end: 'cancel' }));
+      if (S.net.fix && S.net.fix.id === id) { const net = Object.assign({}, S.net); delete net.fix; S = Object.assign({}, S, { net }); save(); }
+      render();
+    })),
     noticed: () => { notice = null; renderModal(); if (S.cash < 0) swap('debt'); },
     pass: (v) => play(R.pass(S, v), 'pass'),
     // Чужа фабрика: робити тут нічого, тож у спільній грі хід одразу переходить далі.
@@ -838,11 +1036,23 @@
       const d = ui.draft, cash = /^-/.test(d.cash) ? -readSum(String(d.cash).slice(1)) : readSum(d.cash), product = readSum(d.product), debt = readSum(d.debt), shares = {};
       if (Number.isNaN(cash) || Number.isNaN(product) || Number.isNaN(debt)) return fail('Гроші, продукт і борг треба вписати цифрами.');
       for (const id in E) { shares[id] = readSum(d.shares[id]); if (!(shares[id] <= 100)) return fail(`${E[id].name}: акцій може бути від 0 до 100.`); }
-      const next = R.edit(S, { cash, image: ui.image, product, debt, shares, tenders: d.tenders, directors: d.directors, ring: d.ring });
-      if (inRoom() && next !== S) next.net = Object.assign({}, next.net, { edits: (next.net.edits || 0) + 1 });
-      done(next);
+      const patch = { cash, image: ui.image, product, debt, shares, tenders: d.tenders, directors: d.directors, ring: d.ring }, next = R.edit(S, patch);
+      if (next === S || !others().length) return done(next);
+      const id = 'edit' + newId();
+      S = Object.assign({}, S, { net: Object.assign({}, S.net, { fix: { id, patch: JSON.parse(JSON.stringify(patch)), base: fixBase(S) } }) });
+      save();
+      propose(id, { kind: 'edit', by: S.num, p: S.num, n: turnN(), l: next.log[0].lines }).then(() => { if (votes().some((v) => v.id === id)) swap('history'); });
     }
   };
+  function setVote(id, change) {
+    const all = (ROOM && ROOM.votes) || {};
+    ROOM = Object.assign({}, ROOM, { votes: Object.assign({}, all, { [id]: Object.assign({}, all[id], change(all[id] || {})) }) });
+  }
+  const propose = (id, v) => wait(putVote(id, '', Object.assign({ at: SERVER_TIME }, v)).then((ok) => {
+    if (!ok) return toast('Не вдалося почати голосування. Спробуй ще раз.');
+    setVote(id, (x) => Object.assign({}, v, { at: Date.now() }, x));
+    tally(); render();
+  }));
 
   function fail(text) { ui.err = text; render(); const e = document.querySelector('.err[role]'); if (e) e.scrollIntoView({ block: 'center' }); }
   // Записує зміну й показує екран to.
@@ -866,10 +1076,10 @@
   }
 
   // Які дії коли дозволені. Без кімнати обмежень немає.
-  const NEED = { income: incomeLock, saveEdit: editLock, elect: () => cellLock('election') };
+  const NEED = { income: incomeLock, saveEdit: () => '', elect: () => cellLock('election') };
   ['pass', 'skipCell', 'delta', 'buy', 'produce', 'sell', 'winDeal', 'stay', 'dealFail', 'decisiveFail', 'outer', 'build', 'landIncome', 'attract', 'imageCard', 'chanceCard', 'bonus', 'casino']
     .forEach((a) => { NEED[a] = () => cellLock(); });
-  const VIEW_LOCK = { edit: editLock, election: NEED.elect, cash: () => (inRoom() ? 'no' : '') };
+  const VIEW_LOCK = { election: NEED.elect, cash: () => (inRoom() ? 'no' : '') };
   ['deal', 'decisive', 'tender', 'image', 'chance', 'bonus', 'casino', 'pr', 'plus', 'startcell'].forEach((v) => { VIEW_LOCK[v] = () => cellLock(); });
   function run(a, v) {
     if (busy) return;
@@ -897,7 +1107,7 @@
     if (!S) name = 'new'; else if (!Object.prototype.hasOwnProperty.call(V, name)) name = 'card';
     // Запрошення в гру, де цей телефон уже є: просто показуємо гравців.
     if (name === 'new' && inRoom() && readCode(arg) === S.net.room) { name = 'players'; window.history.replaceState(null, '', '#players'); }
-    if (S && VIEW_LOCK[name] && VIEW_LOCK[name]()) { name = name === 'edit' ? 'history' : 'move'; window.history.replaceState(null, '', '#' + name); }
+    if (S && VIEW_LOCK[name] && VIEW_LOCK[name]()) { name = 'move'; window.history.replaceState(null, '', '#' + name); }
     const app = document.getElementById('app'), f = document.activeElement;
     const key = !fresh && f && f.dataset ? (f.id ? '#' + f.id : f.dataset.a ? `[data-a="${f.dataset.a}"]${f.dataset.v ? `[data-v="${f.dataset.v}"]` : ''}` : '') : '';
     const tab = (to, text, cls) => `<button ${act('swap', to)} ${cls ? `class="${cls}"` : ''} ${name === to ? 'aria-current="page"' : ''}>${text}</button>`;
@@ -917,6 +1127,12 @@
     if (d.f) ui[d.f] = ev.target.value;
     else if (d.d && d.d.startsWith('s_')) ui.draft.shares[d.d.slice(2)] = ev.target.value;
     else if (d.d) ui.draft[d.d] = ev.target.value;
+  });
+  document.addEventListener('change', (ev) => {
+    const key = ev.target.dataset.flt;
+    if (!key) return;
+    filter[key] = key === 'p' ? Number(ev.target.value) : ev.target.value;
+    ui.pages = 1; ev.target.blur(); render();
   });
   window.addEventListener('hashchange', () => { ui = {}; render(true); });
   // Якщо картка відкрита у двох вкладках, обидві показують однакове.

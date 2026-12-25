@@ -259,10 +259,10 @@ window.Rules = (function () {
   function applyPay(s, o, partner) {
     return o.from === s.num
       ? commit(s, { product: 0, cash: s.cash + o.sum }, 'Продукт продано. Клієнт: ' + partner, COLORS.client, '', true)
-      : addCash(s, -o.sum, 'Ти клієнт. Продавець: ' + partner, COLORS.client, true);
+      : addCash(s, -o.sum, 'Оплата клієнта. Продавець: ' + partner, COLORS.client, true);
   }
 
-  const edit = (s, patch) => commit(s, patch, 'Виправлено вручну', COLORS.edit);
+  const edit = (s, patch, lock) => commit(s, patch, 'Виправлено вручну', COLORS.edit, '', lock);
 
   return {
     ENTERPRISES, COUNTRIES, DEALS, DECISIVE, IMAGE_CARDS, CHANCE_CARDS, START_CASH, ALL_SHARES, CONTROL, VOTES, COLORS,

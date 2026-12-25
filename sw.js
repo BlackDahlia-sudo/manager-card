@@ -1,6 +1,6 @@
 // Дає застосунку працювати без інтернету.
 // Файли беруться з пам'яті телефона, а свіжі версії тихо довантажуються на наступний запуск.
-const CACHE = 'manager-card-4';
+const CACHE = 'manager-card-5';
 const FILES = ['./', 'index.html', 'style.css', 'config.js', 'sync.js', 'rules.js', 'app.js', 'manifest.webmanifest'];
 // Без іконок застосунок теж має працювати.
 const ICONS = ['icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
